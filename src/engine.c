@@ -577,6 +577,7 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   qd_decoder *d = e->decoder;
   qd_decoder_vision(d, NULL);
   if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
+      (qd_decoder_prefill_ahead(d, NULL, 0, count), 0) ||
       qd_decoder_prefill(d, ids, count, chunks, n, &out[0], hidden, seconds))
     return decoder_error(e, "prefill");
   double first = now();
@@ -631,6 +632,37 @@ static int unpark(qd_engine *e, q4_parked *q) {
     return decoder_error(e, "unpark");
   q4_unpark_commit(&e->park, q);
   return 0;
+}
+
+// Where a prompt stops for save points, and the chunks up to each stop.
+typedef struct {
+  const qd_engine_request *q;
+  uint32_t count, start, chunk, narrow_below;
+  uint32_t grid, early, fork, disk_mark; // 0: none
+  int marking;
+} prompt_plan;
+
+// Fill the chunks from `from` to the next stop, and return that stop.
+static uint32_t prompt_segment(const prompt_plan *p, uint32_t from, uint32_t *chunks, uint32_t *n) {
+  const uint32_t regular = (from / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY;
+  const uint32_t stops[] = {p->marking ? regular : 0, p->early, p->disk_mark, p->fork};
+  uint32_t stop = p->count;
+  for (size_t i = 0; i < sizeof stops / sizeof *stops; ++i)
+    if (stops[i] > from && stops[i] < stop)
+      stop = stops[i];
+  *n = 0;
+  for (uint32_t at = from; at < stop;) {
+    uint32_t end = at + qd_prompt_rows(p->chunk, p->narrow_below, stop - at);
+    // Finish the interrupted chunk, then return to cold boundaries.
+    if (at == p->start && p->grid && at % p->grid)
+      end = at + p->grid - at % p->grid;
+    for (uint32_t i = 0; i < p->q->split_count; ++i)
+      if (p->q->splits[i] > at && p->q->splits[i] < end)
+        end = p->q->splits[i];
+    chunks[(*n)++] = end - at;
+    at = end;
+  }
+  return stop;
 }
 
 // Forwards the decoder's per-segment chunk boundaries to the request's
@@ -1096,33 +1128,20 @@ select:
     uint32_t total = 0, position, bank, older, last;
     q4_progress progress = {q, 0, 0};
     int cancelled = 0;
+    prompt_plan plan = {q, count, start, chunk, o->narrow_below, grid, early, fork, 0, marking};
     for (uint32_t from_at = start; from_at < count && !cancelled;) {
-      uint32_t stop = count;
-      if (marking && (from_at / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY < count)
-        stop = (from_at / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY;
-      if (early > from_at && early < stop)
-        stop = early;
-      if (use_disk && disk_mark > from_at && disk_mark < stop)
-        stop = disk_mark;
-      if (fork > from_at && fork < stop)
-        stop = fork;
-      uint32_t *chunks = e->chunks + total, n = 0;
-      for (uint32_t at = from_at; at < stop;) {
-        uint32_t end = at + qd_prompt_rows(chunk, o->narrow_below, stop - at);
-        // Finish the interrupted chunk, then return to cold boundaries.
-        if (at == start && grid && start % grid)
-          end = start + grid - start % grid;
-        for (uint32_t i = 0; i < q->split_count; ++i)
-          if (q->splits[i] > at && q->splits[i] < end)
-            end = q->splits[i];
-        chunks[n++] = end - at;
-        at = end;
-      }
+      plan.disk_mark = use_disk ? disk_mark : 0;
+      uint32_t *chunks = e->chunks + total, n, after = 0;
+      uint32_t stop = prompt_segment(&plan, from_at, chunks, &n);
+      if (stop < count)
+        prompt_segment(&plan, stop, chunks + n, &after);
+      qd_decoder_prefill_ahead(d, ids + stop, after ? chunks[n] : 0, count);
       progress.offset = from_at;
       progress.completed = 0;
       qd_decoder_prefill_progress(d, q->prefill_progress ? q4_on_progress : NULL,
                                   &progress);
-      int checkpoint = grid && stop < count;
+      // A save point needs the draft model's state but no scores.
+      int checkpoint = e->dflash && !o->depth && stop < count;
       int resume = grid && from_at % grid;
       if (resume)
         qd_model_resume_at(e->model, from_at);
@@ -1134,7 +1153,9 @@ select:
       qd_decoder_prefill_progress(d, NULL, NULL);
       if (status) {
         free(out);
-        return decoder_error(e, "prefill");
+        status = decoder_error(e, "prefill");
+        qd_decoder_prefill_drop(d);
+        return status;
       }
       if (qd_decoder_was_cancelled(d)) {
         total += progress.completed;
@@ -1160,6 +1181,7 @@ select:
       }
       from_at = stop;
     }
+    qd_decoder_prefill_drop(d);
     r->chunks = total;
     r->chunk_seconds = e->seconds;
     if (cancelled) {

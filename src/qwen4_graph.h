@@ -92,6 +92,7 @@ void qd_model_ple_slot(qd_model *m, uint32_t slot);
 // fn has to give the attention caches memory for positions below end. A graph
 // that writes there fails to build if it returns nonzero.
 void qd_model_reserve(qd_model *m, int (*fn)(void *ctx, uint32_t end), void *ctx);
+int qd_model_grow(qd_model *m, uint32_t end); // call it now
 uint32_t qd_model_rows(const qd_model *m);
 uint32_t qd_model_capacity(const qd_model *m);
 
@@ -174,6 +175,13 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds);
+// The next qd_decoder_prefill call ends at a save point, and the one after it
+// starts with `rows` rows of `ids`. It reads their n-gram rows during its last
+// chunk. Zero rows: nothing follows. The caches get memory up to position `end`
+// while the first chunk runs, instead of between later ones.
+void qd_decoder_prefill_ahead(qd_decoder *d, const uint32_t *ids, uint32_t rows, uint32_t end);
+// Drop what was read ahead, for a prompt that stops at a save point.
+void qd_decoder_prefill_drop(qd_decoder *d);
 // Install optional inter-chunk prefill callback on the Qwen4 decoder.
 void qd_decoder_prefill_progress(
     qd_decoder *d, int (*fn)(void *context, uint32_t done, uint32_t total),
