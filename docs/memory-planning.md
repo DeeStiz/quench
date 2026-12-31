@@ -58,7 +58,11 @@ The plan counts bytes as Metal does (`MTLDevice.currentAllocatedSize`), because 
 
 The working set already leaves a quarter to a third of memory to macOS.
 
-With experts on the SSD, "fits" also needs memory for at least half of them. With fewer, the verdict is "tight" and replies are slower.
+With experts on the SSD, 0.5.0 also checks whether the cache budget
+covers half the expert bytes. Below that threshold the verdict is
+"tight". Padding can make the estimate optimistic. The [slot-count
+trial](performance-trials.md#packing-mixed-gguf-experts) shows when
+the byte and slot thresholds disagree.
 
 These are reported separately and kept out of the total:
 
@@ -132,6 +136,10 @@ Gemma's typed binder copies every unaligned tensor, and those copies used to sit
 Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB counted by Metal). Clean file pages never appear in footprint, though, so whether Metal kept the duplicate mapped pages resident was never measured. With the old binder, Metal's `currentAllocatedSize` matched a plan that counted them (+0.02–0.03% on Gemma).
 
 ## How each family is planned
+
+The [planner timing comparison](performance-trials.md#planning-time)
+measures how long it took to produce the same plans with different
+metadata readers. It does not measure model loading.
 
 Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c), [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)), [`plan_muse_glimmer.c`](../src/plan_muse_glimmer.c) ([Muse Glimmer](muse-glimmer.md)), [`plan_lfm3.c`](../src/plan_lfm3.c) ([LFM3](lfm3.md)), [`plan_decoder.c`](../src/plan_decoder.c) (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS and Mistral Small 4), [`plan_qwen4_exp.c`](../src/plan_qwen4_exp.c) (Qwen4-Exp) and [`plan_dory2.c`](../src/plan_dory2.c) ([Dory2.0](dory2.md#memory)). Each planner has two functions:
 

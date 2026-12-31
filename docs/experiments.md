@@ -83,6 +83,28 @@ oMLX was short of memory and read the n-gram table from the SSD.
 
 Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every long prompt later. [8-bit prompts](#after-the-8-bit-kernels) narrow that gap, which is larger than these warm runs suggest.
 
+## Performance trials after 0.5.0
+
+December 31, 2026. [Measurements and limits](performance-trials.md)
+cover individual prototypes based on `19ef1ab2`. None changed release
+behavior. Work paused before integrated qualification.
+
+- **Keep for further checks.** [Packing mixed GGUF experts](performance-trials.md#packing-mixed-gguf-experts)
+  reduced SSD traffic on the 95B model. The smallest budgets gained
+  little. [Growing KV](performance-trials.md#growing-kv-on-demand)
+  saved memory on shorter conversations and added shutdown cost.
+- **Revise the first reader.** [Catalog planning](performance-trials.md#planning-time)
+  improved, but a single GGUF plan regressed. Reading vocabulary
+  metadata in blocks and reusing one layout per plan fixed that case.
+  [Repeated text](performance-trials.md#tokenization) encoded faster
+  on most inputs. One tool case got slower.
+- **Leave the defaults alone.** [Paired attention](performance-trials.md#compressed-attention)
+  slowed Qwen3 0.6B long decode. [Packed Gemma projections](performance-trials.md#gemma-4-packed-decode)
+  gave no clear whole-request gain. The Glimmer
+  [pause and resume comparison](performance-trials.md#reusing-prompt-and-draft-work)
+  had different prefix reuse in the control. The graded Qwen4 repair
+  and resident NemoChonk draft comparisons have no new result.
+
 ## LastKV and LEND
 
 December 30, 2026. Two long-context projects, read and not built. Speeds and scores are their authors'.

@@ -14,6 +14,10 @@ list rates by workload and build. The [trial files](#reading-the-trial-data)
 include runs excluded from timing. Use each report's baseline. These tests
 span several builds and do not constitute a rerun of every model on one revision.
 
+For development builds after 0.5.0, see the [separate trial record](performance-trials.md).
+Its comparisons use the same Mac and baseline. They cover fixed input
+and output checks, with no new score for task completion.
+
 ### Prompt and decode measurements
 
 | Test | Observation | What the comparison covers |
@@ -1608,6 +1612,9 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Inference](../benchmarks/next-inference-2026-12-31.csv) and [answer digests](../benchmarks/next-answers-2026-12-31.csv) after 0.5.0 | Pair by workload, model, KV, expert budget and run. [Arm definitions](performance-trials.md#how-to-read-the-runs) vary by experiment. | A matching final row does not test all earlier score rows. |
+| [Planning](../benchmarks/next-planning-2026-12-31.csv) and [expert slots](../benchmarks/next-slots-2026-12-31.csv) | Compare within one series and set of simulated limits. [Settings](performance-trials.md#planning-time) | A plan for an 8 GiB Mac supplies no timing on that Mac. |
+| [Encoding](../benchmarks/next-encoding-2026-12-31.csv) | Match each checkpoint and case. [Timing boundaries](performance-trials.md#tokenization) | The batch digest spans seven cases. RSS covers the whole process. |
 | [Repair runs on larger models](../benchmarks/repair-runs-2026-12-30.csv) | One row per run. [Three models](experiments.md#graded-repairs-on-larger-models) at 1,024 output tokens per request. `files_correct` counts correct final files whatever the closing reply. | The mlx-lm row is incomplete, and its tool parser removed the indentation the tasks need. Don't use it as a score. |
 | [Repair runs](../benchmarks/repair-runs-2026-12-29.csv) | Match `stock` and `candidate` within workload, suite and run number. [Qwen3.5 4B](experiments.md#coding-regressions-and-prompt-reuse) used 256 output tokens per request, [Qwen3.8 GGUF](experiments.md#four-gguf-repairs) used 512. | Use `timed_pair=1` only for client timing. Thermal 0 is nominal, 1 is fair. Exclusions apply to the pair. `peak_bytes` samples the server process. Competitor footprints can exclude worker processes. |
 | [Tool context](../benchmarks/tool-context-2026-12-29.csv) | Sum `client_s` and `uncached_tokens` over four turns per run. Compare `stable=0` with `stable=1` within pair 1 or 2. | [Post-merge verification](experiments.md#file-reads-with-a-changing-catalog) has no baseline. `first_token_s` measures the first streamed fragment. |

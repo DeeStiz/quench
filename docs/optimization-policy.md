@@ -69,6 +69,11 @@ Keep precision-changing routes explicit in this rollout. On Muse Glimmer's packe
 
 ## Promotion and calibration
 
+For an example of why the unit of measurement matters, see the
+[attention trials](performance-trials.md#compressed-attention).
+A faster reduction in isolation gives no estimate of the time saved
+per reply. The trials left device selection unchanged.
+
 Store the qualification envelope with each candidate. Key it to the model revision or proven tensor layout, hardware and OS features, weight and KV formats, verifier, context range, request mode and relevant build or shader identity. The shipped default should be a deliberate decision. A small local benchmark can select among paths already qualified for that envelope, and invalidation should restore the built-in policy. Reuse the existing profile keys for Qwen4. Extend keys only when a new decision depends on an additional input. Calibrate with fixed inputs and a bounded startup budget. Run longer workloads through explicit deep calibration.
 
 Test the proposed default and participating combinations against the shipping default and an appropriate reference. Compare exact tokens for greedy paths with an exact contract. For numerical or sampled paths, use the adapter's agreed error bounds and seeded or statistical tests. Include a hard prompt or memory corner, copy and tool workloads where relevant, and continuation, pause/resume and prefix reuse. Record first-ID time, decode throughput, full request time, setup cost and peak memory. Require repeatable improvements on the stated objective within the qualification envelope. A combination can qualify even when one of its parts is neutral on its own. See [benchmark acceptance](benchmarks.md).

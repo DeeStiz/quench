@@ -603,6 +603,10 @@ Pressure was normal, thermal state reached fair and swapouts were unchanged.
 
 ## Sixteen-row verification
 
+A later [copy verification trial](performance-trials.md#reusing-prompt-and-draft-work)
+found equal joined IDs but a different reuse length in the continuous
+control. It is excluded from these performance results.
+
 December 22, 2026, M5 Max. The vector kernels compute each verified row
 separately, so eight rows cost almost three times as much as two. From six
 rows, target projections now use the matrix units. One SIMD group computes

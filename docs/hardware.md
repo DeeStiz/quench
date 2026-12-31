@@ -99,6 +99,10 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
+The [attention trials](performance-trials.md#compressed-attention)
+used two Metal language targets on the same M5 Max. Neither a language
+target nor a simulated family number provides coverage of another GPU.
+
 - **Coverage.** The M1 Max reports do not establish correctness on all of family 7. They cover one chip, macOS 27 and three model families. Only the earlier Qwen4 prompt checks compared output token by token. On 0.3.4 each Mac ran three rounds of every chunk and one of chunk 9, and both ran every chunk again on 0.3.5. Families 8, 9 and 11 still need native runs. On December 25, 2026 Apple's offline compiler turned the 1,007 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate those with them (189 that day) for any GPU, the M5 included. Kernels added since then are not in these counts.
 - **Tensor operations.** 26 of the 47 stage shaders (`STAGE_AIR`), plus standalone `router.metal`, reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.

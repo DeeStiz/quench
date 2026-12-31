@@ -352,6 +352,10 @@ Prompt processing reuses weights across many tokens in a tiled matrix multiply (
 
 ## Memory across Mac sizes
 
+A maximum context is a capacity limit. The [growing KV trial](performance-trials.md#growing-kv-on-demand)
+measured how much memory a shorter conversation actually used while
+keeping that limit fixed.
+
 These are planning criteria. For the deployed server’s idle wake-up policy see [keep-warm](server-lanes.md#qwen4-behaviour-and-limits). The optimized Qwen4 implementation attaches the residency set to the command queue and commits changes when dirty.
 
 Apple Silicon shares physical memory between CPU and GPU. Count a shared allocation once. Budget resident weights, attention/recurrent/sparse-index state per session, speculative rollback snapshots, prefetched rows, temporary activations, and peak import buffers. Reserve headroom for macOS and other apps (leaving roughly 10% of system RAM unwired by default).

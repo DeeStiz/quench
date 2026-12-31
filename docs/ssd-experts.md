@@ -30,7 +30,11 @@ experts read from the SSD: 525 of 3119 for the prompt (waited 0.20 s), 365 of 33
 
 A reply uses mostly the same few experts, so it soon finds nearly all of them in memory. A long prompt uses half to three quarters of all experts in every 2,048 tokens, so its speed depends on the SSD. [Measurements](experiments.md#december-25-2026-experts-on-the-ssd) are from a 48 GiB M5 Max, whose SSD reads about 8 GB/s. No other Mac has been timed. An SSD half as fast makes the waits twice as long.
 
-With less than half of the experts in memory, `quench check` says "tight". The model still runs, but slowly.
+For a model that fits the hardware limits, 0.5.0 reports "tight" when
+the expert budget is less than half the total expert bytes. A GGUF
+can mix matrix sizes. Padding then leaves room for fewer experts than
+the byte ratio suggests. The [mixed GGUF trial](performance-trials.md#packing-mixed-gguf-experts)
+compares actual slot counts and SSD waits across budgets.
 
 Reading does not wear out an SSD. Quench writes nothing.
 
