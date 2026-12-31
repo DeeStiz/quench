@@ -148,11 +148,33 @@ applies the grader's full input check, whatever the model said last.
   turns, and `distribution` passed the public examples but not the rest.
 - **Qwen3.8** ran without reasoning, which is what `auto` selects for its
   family. It wrote text around `FIXED`, or read test files that don't
-  exist until the turn limit. Other efforts were not tried.
+  exist until the turn limit. [Low reasoning](#quench4-again-and-qwen38-with-low-reasoning)
+  did far better.
 - **Qwen4 reused no prompt tokens.** With greedy requests, a DFlash2 draft
   and early checkpoints it resumes only at 2,048-token chunk boundaries, so
   replies match a cold prefill (`grid` in `src/engine.c`). These prompts
   were nearly all shorter. The Quench4 run reused 160,123 of 168,082.
+
+### Quench4 again, and Qwen3.8 with low reasoning
+
+A later window the same day on `859fcbe88705`, whose engine sources match
+the build above, with no file search running. Settings were unchanged
+except that Qwen3.8 requests asked for `reasoning_effort: "low"`. Quench4
+paused 1.5 s between tasks, which client time leaves out.
+
+| Model | Reasoning | Passed | Final files correct | Output tokens | Client time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B Quench4 | low | 25/25 | 25 | 12,438 | 114.0 s |
+| Qwen3.8 27B 4-bit | low | 18/25 | 18 | 21,620 | not usable |
+
+- **Quench4** repeated every prompt hash, output ID and stop reason of its
+  first run. That is 4.6 s per repair in one timed run. The first 14 tasks
+  started and ended at nominal thermal state and the last ten ran at fair.
+  Pressure was normal with no swapouts. Some system services, including the
+  Metal compiler, were busy as the tasks began and none at the end.
+- **Qwen3.8** went from 0 to 18 passes. All seven misses were replies cut
+  off at 1,024 tokens, so a higher limit may pass more. Memory pressure
+  rose above normal with 1,220 swapouts, which rules out its 258.9 s.
 
 ### mlx-lm on the same Quench4 weights, not comparable
 
