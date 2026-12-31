@@ -9,6 +9,8 @@ int qd_parse_reasoning_budget(const char *text, uint32_t *out) {
     return -1;
   if (!strcmp(text, "auto"))
     *out = QD_REASONING_AUTO;
+  else if (!strcmp(text, "coding"))
+    *out = QD_REASONING_CODING;
   else if (!strcmp(text, "unlimited"))
     *out = 0;
   else {
@@ -24,11 +26,15 @@ int qd_parse_reasoning_budget(const char *text, uint32_t *out) {
 
 qd_reasoning_profile qd_reasoning_for(qd_arch arch, uint32_t budget) {
   const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
-  if (!budget || (budget != QD_REASONING_AUTO && !pol->supports_reasoning_budget))
+  if (!budget || (!qd_reasoning_by_model(budget) && !pol->supports_reasoning_budget))
     return (qd_reasoning_profile){0};
   qd_reasoning_profile profile = pol->short_answer;
-  if (budget != QD_REASONING_AUTO)
+  if (!qd_reasoning_by_model(budget))
     profile.limit = budget;
+  if (budget == QD_REASONING_CODING && pol->coding_effort) {
+    profile.otherwise = profile.effort;
+    profile.effort = pol->coding_effort;
+  }
   return profile;
 }
 
@@ -49,7 +55,7 @@ static const qd_provider_policy k_fallback = {
 static const qd_provider_policy k_policies[] = {
     {
         .arch = QD_ARCH_QWEN4,
-        .short_answer = {"low", 32},
+        .short_answer = {.effort = "low", .limit = 32},
         .display_name = "Qwen4",
         .media_label = "images",
         .default_chunk = 2048,
@@ -124,7 +130,10 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_QWEN35,
-        .short_answer = {"none", 0},
+        // Only Qwen3.8's template has low. With it, that model passed 18 of 25
+        // repairs instead of none, and none of 20 Lean proofs instead of six.
+        .short_answer = {.effort = "none"},
+        .coding_effort = "low",
         .display_name = "Qwen3.5",
         .media_label = "images",
         .default_chunk = 2048,
@@ -150,7 +159,7 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_GEMMA4,
-        .short_answer = {"none", 0},
+        .short_answer = {.effort = "none"},
         .display_name = "Gemma 4",
         .media_label = "media blocks",
         .default_chunk = 2048,
@@ -201,7 +210,7 @@ static const qd_provider_policy k_policies[] = {
         // Meta Muse Glimmer 1.5 (text engine): sampling defaults from
         // generation_config.json / model card (T=1.0, top_p=0.95, top_k=64).
         .arch = QD_ARCH_MUSE_GLIMMER,
-        .short_answer = {"low", 0},
+        .short_answer = {.effort = "low"},
         .display_name = "Muse Glimmer 1.5",
         .prefill_progress_sse = 1,
         .media_label = "images",

@@ -8,6 +8,7 @@
 static void reasoning_profiles(void) {
   uint32_t n;
   assert(!qd_parse_reasoning_budget("auto", &n) && n == QD_REASONING_AUTO);
+  assert(!qd_parse_reasoning_budget("coding", &n) && n == QD_REASONING_CODING);
   assert(!qd_parse_reasoning_budget("unlimited", &n) && !n);
   assert(!qd_parse_reasoning_budget("1", &n) && n == 1);
   assert(!qd_parse_reasoning_budget("1048576", &n) && n == 1048576);
@@ -19,13 +20,20 @@ static void reasoning_profiles(void) {
 
   qd_reasoning_profile q4 = qd_reasoning_for(QD_ARCH_QWEN4, QD_REASONING_AUTO);
   assert(!strcmp(q4.effort, "low") && q4.limit == 32);
+  q4 = qd_reasoning_for(QD_ARCH_QWEN4, QD_REASONING_CODING);
+  assert(!strcmp(q4.effort, "low") && q4.limit == 32 && !q4.otherwise);
   assert(qd_reasoning_for(QD_ARCH_QWEN4, 128).limit == 128);
   assert(!qd_reasoning_for(QD_ARCH_QWEN4, 0).effort);
   assert(!qd_reasoning_for(QD_ARCH_GPT_OSS, QD_REASONING_AUTO).effort);
   const qd_arch others[] = {QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MUSE_GLIMMER};
   for (size_t i = 0; i < sizeof others / sizeof *others; ++i) {
     qd_reasoning_profile p = qd_reasoning_for(others[i], QD_REASONING_AUTO);
-    assert(!p.limit && !strcmp(p.effort, others[i] == QD_ARCH_MUSE_GLIMMER ? "low" : "none"));
+    assert(!p.limit && !p.otherwise);
+    assert(!strcmp(p.effort, others[i] == QD_ARCH_MUSE_GLIMMER ? "low" : "none"));
+    // Coding differs for Qwen3.8, which has low. Qwen3.5 falls back to none.
+    p = qd_reasoning_for(others[i], QD_REASONING_CODING);
+    assert(!p.limit && !strcmp(p.effort, others[i] == QD_ARCH_GEMMA4 ? "none" : "low"));
+    assert(others[i] == QD_ARCH_QWEN35 ? !strcmp(p.otherwise, "none") : !p.otherwise);
     assert(!qd_reasoning_for(others[i], 32).effort);
   }
 }

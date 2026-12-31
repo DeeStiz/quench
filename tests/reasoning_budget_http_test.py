@@ -239,6 +239,40 @@ def launch_glimmer(binary, root):
     check_prompts(prompts, "Reasoning strength: %s.", [8, 32, 512])
 
 
+def launch_qwen35(binary, root):
+    # One family, two templates. For coding, Qwen3.8 gets the low level only its
+    # template has. Everything else stays off, including a template that thinks
+    # unless told not to.
+    end, close = 258, 260
+    think, plain = [*THOUGHT.encode(), close, *b"17", end], [*b"17", end]
+    thinks = "{% if enable_thinking is defined and enable_thinking is false %}"
+    levels = "Reasoning effort is set to xhigh."
+    for name, option, template, default in (
+            ("qwen38", "coding", levels, "low"), ("qwen38", "auto", levels, "none"),
+            ("qwen35", "coding", thinks, "none"), ("qwen35-plain", "coding", None, "none")):
+        model = root / name
+        model.mkdir(exist_ok=True)
+        write_model(model)
+        if template:
+            (model / "chat_template.jinja").write_text(template)
+        on = default == "low"
+        server, prompts = launch(binary, root, name, option, [think if on else plain, think])
+        with server as s:
+            entry = s.get("/v1/models/stub")[1]
+            assert entry["quench"]["thinking"]["default"] == default, (name, entry)
+            assert "reasoning_budget" not in entry["quench"], entry
+            for fields, thought in (({}, on), ({"enable_thinking": True}, True)):
+                st, _, data, _ = s.post("/v1/chat/completions", chat("hello", 256, **fields))
+                assert st == 200 and "quench_reasoning" not in data["usage"], data
+                msg = data["choices"][0]["message"]
+                assert msg["content"] == "17", (name, msg)
+                assert (msg.get("reasoning_content") or "") == (THOUGHT if thought else ""), (name, msg)
+        first = [int(i) for i in prompts.read_text().splitlines()[0].split(",")]
+        assert (close in first) != on, (name, first)  # an empty thought turns thinking off
+        if on:
+            check_prompts(prompts, "Reasoning effort is set to %s.", ["low", "xhigh"])
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         qwen4(sys.argv[1], Path(directory))
@@ -246,4 +280,5 @@ if __name__ == "__main__":
         navigation(sys.argv[1], Path(directory))
         launch_qwen4(sys.argv[1], Path(directory))
         launch_glimmer(sys.argv[1], Path(directory))
+        launch_qwen35(sys.argv[1], Path(directory))
     print("Qwen4 reasoning limits, natural stops and Glimmer effort controls passed")

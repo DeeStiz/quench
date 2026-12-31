@@ -2465,7 +2465,7 @@ static int detect_models(config *cfg, const start_options *o, const qd_hardware 
       fprintf(stderr, "warning: alternate %s is unavailable until it can be "
                       "detected: %s\n", slot->name, error);
     const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
-    if (!i && cfg->reasoning_budget && cfg->reasoning_budget != QD_REASONING_AUTO &&
+    if (!i && cfg->reasoning_budget && !qd_reasoning_by_model(cfg->reasoning_budget) &&
         !pol->supports_reasoning_budget)
       return usage_exit("a numeric --reasoning-budget requires a Qwen4 primary model");
     if (i && slot->dflash[0] && !qd_policy_has(pol, QD_CAP_DFLASH))

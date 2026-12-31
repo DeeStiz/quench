@@ -89,8 +89,9 @@ static int optimize_usage(FILE *out, int status) {
         "       quench optimize --workload coding [--capacity N] [--port N] [--serve]\n\n"
         "Without MODEL, use the fastest verified local coding profile that fits.\n"
         "Print a memory-checked serve command. No benchmark or server starts by default.\n"
-        "  --reasoning-budget auto|N|unlimited  Short answers by model (default for lean),\n"
-        "                   a Qwen4 limit (1-1048576), or the native model default\n"
+        "  --reasoning-budget auto|coding|N|unlimited  Defaults by model for the workload\n"
+        "                   (auto, used for lean) or for coding, a Qwen4 limit\n"
+        "                   (1-1048576), or the native model default\n"
         "  --capacity N    Require this many positions instead of sizing automatically\n"
         "  --port N        Select the server port (default 8090)\n"
         "  --serve         Start the server instead of printing the command\n"
@@ -754,6 +755,10 @@ static int optimize_main(int argc, char **argv) {
   }
   if (!coding && !longest && strcmp(work, "chat"))
     return optimize_usage(stderr, 2);
+  if (coding && !lean && budget == QD_REASONING_AUTO) {
+    reasoning = "coding";
+    budget = QD_REASONING_CODING;
+  }
   char dir[PATH_MAX], server[PATH_MAX], error[1024], capacity[16];
   if (cli_find_model(argv[2], dir, sizeof dir))
     return 1;
@@ -816,7 +821,7 @@ static int optimize_main(int argc, char **argv) {
   qd_plan_close(plan);
   snprintf(capacity, sizeof capacity, "%u", p.capacity);
   qd_reasoning_profile profile = qd_reasoning_for(p.arch, budget);
-  if (budget && budget != QD_REASONING_AUTO && !profile.limit) {
+  if (budget && !qd_reasoning_by_model(budget) && !profile.limit) {
     fputs("A numeric --reasoning-budget requires Qwen4. Use auto for other models.\n", stderr);
     return 2;
   }
@@ -836,6 +841,9 @@ static int optimize_main(int argc, char **argv) {
     if (profile.limit)
       fprintf(stderr, "Reasoning: %s effort, target %u reasoning tokens.\n",
               profile.effort, profile.limit);
+    else if (profile.otherwise)
+      fprintf(stderr, "Reasoning: %s where supported, else %s, no numeric cutoff.\n",
+              profile.effort, profile.otherwise);
     else if (profile.effort)
       fprintf(stderr, "Reasoning: %s where supported, no numeric cutoff.\n", profile.effort);
     else
