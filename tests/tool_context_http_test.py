@@ -153,12 +153,14 @@ def main(binary):
         raw, expected = cases()
         expected["original_order"] = raw["permuted"]
         expected["original_text"] = raw["triple"]
-        reference = run(binary, model, root / "native", expected)
+        reference = run(binary, model, root / "native", expected, "--no-stable-tool-context")
         assert reference["original_order"] != reference["permuted"]
         assert reference["original_text"] != reference["triple"]
         actual = run(binary, model, root / "stable", raw, "--stable-tool-context")
         for key, line in actual.items():
             assert line == reference[key], key
+        # The option is on unless the server is told otherwise.
+        assert run(binary, model, root / "default", raw) == actual
         # Description filling edits nested objects. It must stay on the projection.
         combined = run(binary, model, root / "combined", {"both": raw["both"]},
                        "--stable-tool-context", "--omlx-tool-descriptions")

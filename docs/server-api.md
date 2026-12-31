@@ -438,7 +438,7 @@ An earlier variant also shortened edit, read and shell. It saved 679 tokens but 
 
 ### Experimental stable tool context
 
-Launch with `--stable-tool-context` when a client varies tool order or repeatedly reads large files. The option changes what the model sees and can affect its choices. Leave it off for the checkpoint's original prompt. For a catalog consisting entirely of functions with distinct, nonempty names, Quench orders definitions by name (UTF-8 bytes) and normalizes CRLF to LF in function descriptions. It preserves other whitespace and parameter order. Other catalog shapes keep their original order.
+On by default, because clients that vary tool order or repeatedly read large files otherwise re-read much of the prompt. The option changes what the model sees and can affect its choices. Launch with `--no-stable-tool-context` for the checkpoint's original prompt. For a catalog consisting entirely of functions with distinct, nonempty names, Quench orders definitions by name (UTF-8 bytes) and normalizes CRLF to LF in function descriptions. It preserves other whitespace and parameter order. Other catalog shapes keep their original order.
 
 On `/v1/chat/completions`, later identical full reads in the same request become `[Unchanged since the earlier full read of this file.]`. The first copy stays in place. Quench compares each result to the latest full read of that path, so a file changing and then reverting still shows all three versions.
 

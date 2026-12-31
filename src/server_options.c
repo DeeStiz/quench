@@ -25,7 +25,7 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
                   .queue_depth = 64,
                   .preempt_slice_s = 0.5, .preempt_max_gib = 2.0,
                   .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
-                  .presence = NAN, .repetition = NAN, .top_k = -1};
+                  .presence = NAN, .repetition = NAN, .top_k = -1, .stable_tool_context = 1};
   cfg->tune.server = 1;
   cache_settings defaults = {.park_gib = 8};
   const char *overrides[CACHE_KEYS][MAX_MODELS];
@@ -56,6 +56,7 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     if (!strcmp(a, "--defer-opencode-background")) { cfg->defer_opencode = 1; continue; }
     if (!strcmp(a, "--compact-opencode-tools")) { cfg->compact_tools = 1; continue; }
     if (!strcmp(a, "--stable-tool-context")) { cfg->stable_tool_context = 1; continue; }
+    if (!strcmp(a, "--no-stable-tool-context")) { cfg->stable_tool_context = 0; continue; }
     if (!strcmp(a, "--reasoning-budget")) {
       if (budget_set || qd_parse_reasoning_budget(value, &cfg->reasoning_budget))
         return usage_exit("--reasoning-budget requires auto, coding, unlimited or 1-1048576, once");

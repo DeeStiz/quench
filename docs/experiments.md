@@ -432,8 +432,9 @@ code all four times, with 6,055 uncached prompt tokens in 1.14 s. Both pairs had
 thermal endpoints, normal pressure and no new swapouts. The final
 repeat took 42 ms to first visible output with the option on. This
 deliberately repetitive workload measures both changes together.
-The flag stays off by default because changing a prompt can change
-tool selection and responses.
+The flag was off by default because changing a prompt can change
+tool selection and responses. It is now on by default;
+`--no-stable-tool-context` restores the original prompt.
 
 ### Reusing a paused prompt
 
