@@ -55,6 +55,50 @@ and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blo
 24-core, 64 GiB Mac. The [128 GiB planning check](experiments.md#simulated-capacity)
 used simulated hardware. It supplies no M2 Ultra timing.
 
+## Comparing two Quench builds
+
+Use [stream_compare.py](../tools/stream_compare.py) to check a change to
+plain greedy decoding. Build `build/stream_cli` and the Metal libraries
+in each checkout. Keep the earlier checkout at a fixed commit. Give both
+builds the same directory of model weights and a JSON object mapping names
+to nonempty prompt ID arrays, for example `{"short":[1,2,3],"repeat":[1,2,3]}`.
+Use the model's own tokenizer and save the rendered IDs alongside the result.
+
+```sh
+before=../baseline/build
+set -- tools/stream_compare.py "$model" "$before" ids.json results.jsonl \
+  --capacity 65536 --kv-cache q8 --tokens 64
+python3.15 "$@" --dry-run
+# Once the exclusive benchmark window is approved and consumers are paused
+quench-build benchmark --consumers-paused -- python3.15 "$@"
+```
+
+The default gives four fresh processes in the order before, after, after,
+before. Each opens the engine once, runs every case in file order with prefix
+reuse off and closes it. Expert slots can stay warm between requests in a
+process. Set `--expert-gib` explicitly to compare SSD budgets. The driver
+pins the executables, libraries, checkpoint metadata, input digest and
+hardware. Record both source commits too. Compare the JSONL rows only after
+the command succeeds and the [server recovers](server.md).
+
+- Compare `first_id_s` and `(generated - 1) / decode_s` separately. Whole
+  process wall time includes model open, result transfer, measurement and
+  teardown. CPU seconds are user plus system time for the child process.
+- Each request reports Metal bytes, lifetime peak physical footprint and
+  process wired bytes. Wired bytes include CPU pages. GPU-only wired
+  memory is unavailable here. Disk read and write deltas are process
+  counters. The two `experts` arrays give uses, reads and observed wait in
+  seconds for the prompt and reply.
+- The driver rejects output ID or final score differences, incomplete
+  requests, heat, memory pressure and swap-outs. A failed or interrupted
+  run can leave a partial log. Use a fresh output path on every attempt.
+- For a second check use `--trace-scores` with a new output path. The driver
+  hashes the full BF16 vocabulary row behind each output ID and deletes the
+  temporary rows. Each request needs two bytes per vocabulary entry per
+  generated ID on disk. Keep these instrumented runs out of timing results.
+  Adapters must expose a score row for each ID. For drafting or multi-turn
+  quality use the [task evaluations](evaluation.md) as well.
+
 ## Qwen4 long tool request
 
 The Qwen4 target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
