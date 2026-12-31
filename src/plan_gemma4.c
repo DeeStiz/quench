@@ -54,6 +54,12 @@ static int draft_weights(const qd_plan_source *s, const char *directory, qd_memo
     p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
     if (!d.packed)
       gemma4_draft_matrices(&d, packed_bytes, p);
+    // A draft always checks COPY_LIMIT rows. Save its scratch sizes
+    // before closing the checkpoint so the context search can reuse them.
+    size_t draft[G4D_BUFFERS];
+    static_assert(sizeof draft <= QD_PLAN_MEMO);
+    gemma4_draft_sizes(&d, COPY_LIMIT, draft);
+    memcpy(s->memo, draft, sizeof draft);
   }
   qd_checkpoint_close(ck);
   return status;
@@ -197,13 +203,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, checked, bytes);
   p->scratch = 0;
   if (o->dflash_dir) {
-    gemma4_draft d;
-    qd_checkpoint *ck = open_draft(s, o->dflash_dir, &d, error, size);
-    if (!ck)
-      return -1;
-    qd_checkpoint_close(ck);
     size_t draft[G4D_BUFFERS];
-    gemma4_draft_sizes(&d, checked, draft);
+    memcpy(draft, s->memo, sizeof draft);
     for (uint32_t i = 0; i < G4D_BUFFERS; ++i)
       scratch(p, draft[i]);
     // A GGUF file's checked rows run as a short prompt chunk.

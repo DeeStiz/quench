@@ -4,6 +4,7 @@
 // ordinary text: only the chat renderer emits control IDs. MLX tokenizer.json
 // and GGUF exports of the same model load into the same tables.
 #include "tokenizer_internal.h"
+#include "gguf_model.h"
 
 #include <jansson.h>
 
@@ -150,7 +151,7 @@ static int build(qt_tokenizer *t, const char *path, const span *specials, uint32
 int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size) {
   json_error_t je;
   // token_str holds an escaped NUL for byte 0; only token_bytes is read.
-  json_t *root = json_load_file(path, JSON_ALLOW_NUL, &je);
+  json_t *root = qd_read_json_file(path, JSON_ALLOW_NUL, &je);
   if (!root)
     return qt_fail(error, size, "cannot read %s: %s", path, je.text);
   int st = 0;
@@ -247,7 +248,7 @@ static long byte_level(const int16_t byte_of[324], const char *text, uint8_t *ou
 // which are the release's: low, high and max, high by default.
 int qt_load_tekken_hf(qt_tokenizer *t, const char *path, char *error, size_t size) {
   json_error_t je;
-  json_t *root = json_load_file(path, JSON_ALLOW_NUL, &je);
+  json_t *root = qd_read_json_file(path, JSON_ALLOW_NUL, &je);
   if (!root)
     return qt_fail(error, size, "cannot read %s: %s", path, je.text);
   const json_t *model = json_object_get(root, "model");

@@ -25,6 +25,18 @@ static int config(const qd_plan_source *s, m5_config *c, char *error, size_t siz
   return m5_config_parse(s->config, c, error, size);
 }
 
+// Opening a GGUF to identify its layout can walk the entire vocabulary.
+// All capacity and SSD budget probes on one plan use the same checkpoint.
+enum { LAYOUT, HEAD_BYTES, HEAD_LARGEST, MEMO_WORDS };
+static_assert(MEMO_WORDS * sizeof(uint64_t) <= QD_PLAN_MEMO);
+
+static int packed(const qd_plan_source *s) {
+  uint64_t *memo = s->memo;
+  if (!memo[LAYOUT])
+    memo[LAYOUT] = m5_is_packed(s->directory) ? 2 : 1;
+  return memo[LAYOUT] == 2;
+}
+
 static int stored(const qd_plan_settings *o) {
   return !o->requant.expert_bits && !o->requant.rest_bits;
 }
@@ -52,7 +64,7 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (config(s, &c, error, size))
     return -1;
   const qd_plan_requant *q = &o->requant;
-  if (m5_is_packed(s->directory)) {
+  if (packed(s)) {
     // The checkpoint as the engine binds it: the text trunk only.
     // The MTP head is priced at runtime for the chosen depth.
     if (!stored(o)) {
@@ -160,12 +172,22 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   p->per_position = per_position;
   if (o->depth) {
     uint64_t state, kv;
-    if (!m5_is_packed(s->directory) || o->requant.no_mtp) {
+    if (!packed(s) || o->requant.no_mtp) {
       snprintf(error, size, "NemoChonk MTP needs a converted, MLX or GGUF checkpoint with its head");
       return -1;
     }
-    if (head_weights(s, &c, p, error, size))
-      return -1;
+    // Keep the head separate from the trunk and the current expert budget.
+    // Its weights are independent of depth. State and KV are priced below.
+    uint64_t *memo = s->memo;
+    if (!memo[HEAD_BYTES]) {
+      qd_memory_plan head = {0};
+      if (head_weights(s, &c, &head, error, size))
+        return -1;
+      memo[HEAD_BYTES] = head.draft_weights;
+      memo[HEAD_LARGEST] = head.largest_buffer;
+    }
+    p->draft_weights = memo[HEAD_BYTES];
+    p->largest_buffer = qd_max64(p->largest_buffer, memo[HEAD_LARGEST]);
     nk_mtp_state(&state, &kv);
     p->state += state + qd_pg((uint64_t)c.dim * 2); // and the last row the head reads
     p->per_position += kv;
@@ -199,7 +221,7 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
               qd_pg((c.vocab + QD_ARGMAX_SPAN - 1) / QD_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
   // Keep the weight plan independent of capacity and chunk length.
   // Charge the three input buffers to state for the selected settings.
-  if (m5_is_packed(s->directory)) {
+  if (packed(s)) {
     for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
       const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
       if (nk_input_table(t->name) < 0)
@@ -245,7 +267,7 @@ static int m5_experts(const qd_plan_source *s, uint64_t *least, uint64_t *all, c
   m5_converted v;
   nk_expert_map map;
   *least = *all = 0;
-  if (!m5_is_packed(s->directory))
+  if (!packed(s))
     return 0;
   if (config(s, &c, error, size))
     return -1;
