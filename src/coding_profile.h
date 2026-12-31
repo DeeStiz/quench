@@ -11,6 +11,8 @@
 int qd_coding_flags(qd_arch arch, const char **args, int n);
 int qd_coding_calibration(const char *model, uint32_t capacity, const char *reasoning,
                           const char *draft, uint32_t rows);
+// Prints or starts the fastest calibrated plan that still applies. -1 without
+// one, after saying what changed since the fastest that no longer does.
 int qd_coding_select(uint32_t capacity, int recommend, int serve, const char *port);
 
 #endif

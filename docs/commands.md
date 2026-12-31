@@ -7,7 +7,7 @@
 | `quench list` | Shows your chat models, their sizes and whether each fits this Mac |
 | `quench search TEXT` | Filters that list by installed model name or family, ignoring case |
 | `quench pull PUBLISHER/MODEL` | Prints a shell-quoted `hf download` command; makes no network request |
-| `quench recommend --workload coding` | [Select a verified local plan](#choose-a-model-for-coding) by seconds per successful repair |
+| `quench recommend --workload coding` | [Picks a model for coding](#choose-a-model-for-coding): the fastest one calibrated on this Mac, else the one that did best in our tests |
 | `quench recommend [--capacity N]` | Finds the installed model with the lowest comfortable memory estimate at N positions |
 | `quench doctor` | Checks GPU support, the server executable and the shader library without running inference |
 | `quench top [--port N]` | Shows the active chat model and a snapshot of the local [queue](server.md#request-queue) |
@@ -127,6 +127,31 @@ applies separately during calibration.
 
 ### Choose a model for coding
 
+On `main`, both commands work on a fresh install:
+
+```sh
+build/quench recommend --workload coding
+build/quench optimize --workload coding --serve
+```
+
+They use the fastest plan calibrated on this Mac. Without one, they pick the
+first of these that is installed and fits with headroom at 16,384 positions,
+or at your `--capacity N`, and size the context as `optimize MODEL` does.
+The model's folder or repository must have this name:
+
+| Model | Draft used if installed | [25 graded repairs](experiments.md#graded-repairs-on-larger-models) fixed |
+| --- | --- | ---: |
+| `Muse-Glimmer-1.5-30B-Quench4` | `Muse-Glimmer-1.5-30B-INT4-assistant` | 25 |
+| `Qwen4-35B-A3B-abliterated-oQ4-mtp` | `Qwen4-35B-A3B-DFlash2-r12` | 20 |
+| `Qwen3.8-27B-4bit` | `Qwen3.8-27B-DFlash2` | 18 |
+
+Those scores are from one 48 GiB M5 Max at low reasoning effort, which these
+commands select. They say nothing about speed on your Mac. If none of the
+three fits, the commands pick the largest installed model that calls tools
+and say it is untested. If nothing fits, they stop with an error.
+
+#### Calibrate on your Mac
+
 Use Quench 0.5.0 or newer to compare local models and quantizations. Calibrate each checkpoint at
 the context you expect to serve. This is an offline experiment. It needs
 Python 3.15 and the matching Quench build. Start with the dry run, which
@@ -190,9 +215,9 @@ the build, shaders, OS, GPU, memory, model and assistant files, grading
 suite and current memory headroom. Without an exact `--capacity` filter,
 the fastest qualifying entry at any tested context wins.
 `recommend` prints the evidence and command. `optimize` prints a shell-quoted
-command on stdout, or starts it with `--serve`. Both stop if no profile
-qualifies. Ordinary `recommend` and `optimize MODEL` still work without a
-profile. Neither selection nor inference requires Python.
+command on stdout, or starts it with `--serve`. If no profile qualifies,
+both say what changed since the fastest one, such as a new `quench-server`
+or shader build, and use the default above. Neither selection nor inference requires Python.
 
 ### Reasoning defaults
 

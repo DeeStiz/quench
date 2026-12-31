@@ -527,8 +527,10 @@ class CliTests(unittest.TestCase):
                 self.assertIn(field, r.stdout)
             self.assertEqual(shlex.split(self.quench("optimize", *coding, *capacity).stdout), expected)
         for command in ("recommend", "optimize"):
-            r = self.quench(command, *coding, "--capacity", "6144", status=1)
+            r = self.quench(command, *coding, "--capacity", "6144")
+            self.assertIn("No calibrated coding plan", r.stderr)
             self.assertIn("calibrate_coding.py", r.stderr)
+            self.assertIn("--capacity 6144", r.stdout)
         self.assertFalse(self.log.exists())
         args = ("optimize", *coding, "--port", "8976")
         cmd = shlex.split(self.quench(*args).stdout)
@@ -556,19 +558,25 @@ class CliTests(unittest.TestCase):
             if data is not None:
                 cache.write_text(data)
                 cache.chmod(0o600)
-            r = self.quench(*args, "--serve", status=1)
-            self.assertIn("calibrate_coding.py", r.stderr)
-        self.assertFalse(self.log.exists())
+            r = self.quench(*args, "--serve")
+            self.assertIn("We have not tested", r.stderr)
         cache.write_text(json.dumps(dict(version=1, profiles=[profile])))
         cache.chmod(0o620)
-        self.quench(*args, "--serve", status=1)
-        self.assertFalse(self.log.exists())
+        self.quench(*args, "--serve")
+        # Each time the server got the untested default, never the cached argv.
+        default = shlex.split(self.quench(*args).stdout)
+        self.assertNotIn("--no-autotune", default)
+        self.assertEqual(self.records("args"), [default[1:]] * 5)
         cache.chmod(0o600)
         self.assertEqual(shlex.split(self.quench(*args).stdout), argv)
-        self.quench(*args, status=1, QUENCH_QWEN35_DECODE="rows")
-        self.quench(*args, status=1, QUENCH_PICKED_PARTS="2")
+        for name in ("QUENCH_QWEN35_DECODE", "QUENCH_PICKED_PARTS"):
+            r = self.quench(*args, **{name: "2"})
+            self.assertIn(f"Unset {name}", r.stderr)
+            self.assertEqual(shlex.split(r.stdout), default)
         (self.bin / "stages-portable.metallib").write_bytes(b"fallback")
-        self.quench(*args, status=1)
+        r = self.quench(*args)
+        self.assertIn("plan for agent no longer applies. Changed since: the shaders.", r.stderr)
+        self.assertEqual(shlex.split(r.stdout), default)
 
     def test_coding_drops_stale_server_kernels_model_and_draft(self):
         metal = self.bin / "stages.metallib"
@@ -585,9 +593,12 @@ class CliTests(unittest.TestCase):
         altered = self.coding_profile(dict(plan, rows=6), 1.0)
         cache.write_text(json.dumps(dict(version=1, profiles=[altered])))
         cache.chmod(0o600)
-        self.quench("recommend", "--workload", "coding", status=1)
-        for path in (metal, self.bin / "quench-server", model / "model.safetensors",
-                     draft / "model.safetensors", sidecar):
+        self.assertIn("no longer applies", self.quench("recommend", "--workload", "coding").stderr)
+        files = "Its model, draft or macOS changed."
+        for path, why in ((metal, "Changed since: the shaders."),
+                          (self.bin / "quench-server", "Changed since: quench-server."),
+                          (model / "model.safetensors", files), (draft / "model.safetensors", files),
+                          (sidecar, files)):
             with self.subTest(path=path):
                 plan, _ = self.coding_plan(model, 4096, "auto", draft)
                 cache.write_text(json.dumps(dict(version=1, profiles=[self.coding_profile(plan, 1.0)])))
@@ -600,8 +611,55 @@ class CliTests(unittest.TestCase):
                     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
                 else:
                     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
-                r = self.quench("recommend", "--workload", "coding", status=1)
-                self.assertIn("calibrate_coding.py", r.stderr)
+                r = self.quench("recommend", "--workload", "coding")
+                self.assertIn(f"plan for Qwen4-tiny no longer applies. {why}\n", r.stderr)
+                self.assertNotIn("s/success", r.stdout)
+
+    def test_coding_without_a_calibration_prefers_the_model_that_repaired_most(self):
+        coding = ("--workload", "coding")
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        r = self.quench("optimize", *coding, "--serve", QUENCH_OTHER_APPS_GIB="100000", status=1)
+        self.assertIn("  Muse-Glimmer-1.5-30B-Quench4\n", r.stderr)
+        self.assertFalse(self.log.exists())
+
+        def pick():
+            r = self.quench("optimize", *coding, "--port", "8976")
+            cmd = shlex.split(r.stdout)
+            self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], "coding")
+            self.assertIn("calibrate_coding.py", r.stderr)
+            return Path(cmd[1]).name, cmd, r.stderr
+        # Among untested models, the largest one that calls tools.
+        big = [("language_model.big.weight", "BF16", [256, 256]), *plans.TENSORS]
+        plans.write_model(self.models / "a-small", plans.QWEN35, plans.TENSORS)
+        plans.write_model(self.models / "b-large", plans.QWEN35, big)
+        plans.write_model(self.models / "c-small", plans.QWEN35, plans.TENSORS)
+        name, _, said = pick()
+        self.assertEqual(name, "b-large")
+        self.assertIn("We have not tested", said)
+        # A tested one wins whatever its size, and the best of them wins.
+        for tested, config, passed in (("Qwen3.8-27B-4bit", plans.QWEN35, 18),
+                                       ("Qwen4-35B-A3B-abliterated-oQ4-mtp", plans.qwen4_config(), 20),
+                                       ("Muse-Glimmer-1.5-30B-Quench4", plans.GLIMMER, 25)):
+            plans.write_model(self.models / tested, config, plans.TENSORS)
+            name, cmd, said = pick()
+            self.assertEqual(name, tested)
+            self.assertIn(f"fixed {passed} of 25 test repairs on a 48 GiB M5 Max", said)
+            self.assertNotIn("--dflash", cmd)
+        self.quench("optimize", *coding, "--port", "8976", "--serve", STUB_ARGS_ONLY="1")
+        self.assertEqual(self.records("args"), [cmd[1:]])
+        r = self.quench("recommend", *coding)
+        for text in ("Planned GiB for weights", "coding: ", "Muse-Glimmer-1.5-30B-Quench4 --capacity"):
+            self.assertIn(text, r.stdout)
+
+    def test_coding_default_uses_the_draft_the_repairs_ran_with(self):
+        (self.bin / "stages.metallib").write_bytes(b"metal")
+        plans.write_model(self.models / "Qwen4-35B-A3B-abliterated-oQ4-mtp", plans.qwen4_config(), plans.TENSORS)
+        self.add_draft("newer", 2000)
+        args = ("optimize", "--workload", "coding")
+        self.assertNotIn("--dflash", self.quench(*args).stdout)
+        draft = self.add_draft("Qwen4-35B-A3B-DFlash2-r12", 1000)
+        cmd = shlex.split(self.quench(*args).stdout)
+        self.assertEqual(cmd[cmd.index("--dflash") + 1], str(draft))
 
     def test_coding_rejects_unsupported_options_before_launch(self):
         model = self.models / "Qwen4-tiny"

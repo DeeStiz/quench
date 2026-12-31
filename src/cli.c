@@ -87,7 +87,8 @@ static int run_usage(FILE *out, int status) {
 static int optimize_usage(FILE *out, int status) {
   fputs("usage: quench optimize MODEL --workload coding|chat|long-context|lean [options]\n"
         "       quench optimize --workload coding [--capacity N] [--port N] [--serve]\n\n"
-        "Without MODEL, use the fastest verified local coding profile that fits.\n"
+        "Without MODEL, use the fastest calibrated coding plan that fits, or else the\n"
+        "installed model that did best in our repair tests.\n"
         "Print a memory-checked serve command. No benchmark or server starts by default.\n"
         "  --reasoning-budget auto|coding|N|unlimited  Defaults by model for the workload\n"
         "                   (auto, used for lean) or for coding, a Qwen4 limit\n"
@@ -184,11 +185,14 @@ typedef struct {
   qd_arch arch;
 } settings;
 
-// The draft that measured fastest for a family (docs/experiments.md).
+// The draft that measured fastest for a family (docs/experiments.md), or the
+// only one the graded repairs ran with.
 static const struct {
   qd_arch arch;
   const char *name;
-} k_measured_drafts[] = {{QD_ARCH_QWEN4, "Qwen4-35B-A3B-DFlash2-r12"}};
+} k_measured_drafts[] = {{QD_ARCH_QWEN4, "Qwen4-35B-A3B-DFlash2-r12"},
+                         {QD_ARCH_MUSE_GLIMMER, "Muse-Glimmer-1.5-30B-INT4-assistant"},
+                         {QD_ARCH_QWEN35, "Qwen3.8-27B-DFlash2"}};
 
 static int is_measured_draft(qd_arch arch, const char *dir) {
   char name[PATH_MAX];
@@ -694,6 +698,14 @@ static int doctor(void) {
   return failed;
 }
 
+// How a workload plan was asked for: with a model, or by quench optimize or
+// recommend without one. A recommendation prints its details on stdout.
+enum { NAMED, OPTIMIZE, RECOMMEND };
+
+static int optimize(const char *dir, const char *work, const char *reasoning, uint32_t budget,
+                    qd_plan_options o, const char *port, int launch, int unnamed);
+static int coding_plan(uint32_t capacity, int unnamed, int launch, const char *port);
+
 static int optimize_main(int argc, char **argv) {
   const char *work = NULL, *port = NULL, *reasoning = NULL;
   uint32_t budget = 0, rows = 0;
@@ -739,7 +751,7 @@ static int optimize_main(int argc, char **argv) {
   if (implicit) {
     if (strcmp(work, "coding") || reasoning || calibrate)
       return optimize_usage(stderr, 2);
-    return qd_coding_select(o.capacity, 0, launch, port);
+    return coding_plan(o.capacity, OPTIMIZE, launch, port);
   }
   if (calibrate) {
     if (strcmp(work, "coding") || !o.capacity || launch || port || (rows && !draft) ||
@@ -747,21 +759,28 @@ static int optimize_main(int argc, char **argv) {
       return optimize_usage(stderr, 2);
     return qd_coding_calibration(argv[2], o.capacity, reasoning ? reasoning : "unlimited", draft, rows);
   }
+  if (strcmp(work, "coding") && strcmp(work, "lean") && strcmp(work, "chat") &&
+      strcmp(work, "long-context"))
+    return optimize_usage(stderr, 2);
+  char dir[PATH_MAX];
+  if (cli_find_model(argv[2], dir, sizeof dir))
+    return 1;
+  return optimize(dir, work, reasoning, budget, o, port, launch, NAMED);
+}
+
+static int optimize(const char *dir, const char *work, const char *reasoning, uint32_t budget,
+                    qd_plan_options o, const char *port, int launch, int unnamed) {
   int lean = !strcmp(work, "lean"), coding = lean || !strcmp(work, "coding");
   int longest = !strcmp(work, "long-context");
   if (lean && !reasoning) {
     reasoning = "auto";
     budget = QD_REASONING_AUTO;
   }
-  if (!coding && !longest && strcmp(work, "chat"))
-    return optimize_usage(stderr, 2);
   if (coding && !lean && budget == QD_REASONING_AUTO) {
     reasoning = "coding";
     budget = QD_REASONING_CODING;
   }
-  char dir[PATH_MAX], server[PATH_MAX], error[1024], capacity[16];
-  if (cli_find_model(argv[2], dir, sizeof dir))
-    return 1;
+  char server[PATH_MAX], error[1024], capacity[16];
   qd_hardware hw, available;
   if (cli_memory_budget(&hw, &available))
     return 1;
@@ -799,7 +818,7 @@ static int optimize_main(int argc, char **argv) {
     }
   }
   settings s = {.arch = p.arch};
-  if (!longest && p.arch == QD_ARCH_QWEN4) {
+  if (!longest && (p.arch == QD_ARCH_QWEN4 || unnamed)) {
     find_draft(dir, plan, &o, &s);
     if (s.measured) {
       o.dflash_dir = s.draft;
@@ -835,26 +854,27 @@ static int optimize_main(int argc, char **argv) {
     args[n++] = "--dflash";
     args[n++] = o.dflash_dir;
   }
+  FILE *out = unnamed == RECOMMEND ? stdout : stderr;
   if (budget) {
     args[n++] = "--reasoning-budget";
     args[n++] = reasoning;
     if (profile.limit)
-      fprintf(stderr, "Reasoning: %s effort, target %u reasoning tokens.\n",
+      fprintf(out, "Reasoning: %s effort, target %u reasoning tokens.\n",
               profile.effort, profile.limit);
     else if (profile.otherwise)
-      fprintf(stderr, "Reasoning: %s where supported, else %s, no numeric cutoff.\n",
+      fprintf(out, "Reasoning: %s where supported, else %s, no numeric cutoff.\n",
               profile.effort, profile.otherwise);
     else if (profile.effort)
-      fprintf(stderr, "Reasoning: %s where supported, no numeric cutoff.\n", profile.effort);
+      fprintf(out, "Reasoning: %s where supported, no numeric cutoff.\n", profile.effort);
     else
-      fputs("Reasoning: keeping this model's native settings.\n", stderr);
+      fputs("Reasoning: keeping this model's native settings.\n", out);
   }
   if (coding)
     n = qd_coding_flags(p.arch, args, n);
-  fprintf(stderr, "%s: %u positions, BF16 KV, %s drafts, %.2f GiB planned. "
+  fprintf(out, "%s: %u positions, BF16 KV, %s drafts, %.2f GiB planned. "
                   "Server calibration remains automatic.\n", work, p.capacity, p.drafts,
           (double)p.total / (1ull << 30));
-  cli_print_memory(stderr, &p, &available);
+  cli_print_memory(out, &p, &available);
   if (!launch) {
     cli_print_command(stdout, args);
     return 0;
@@ -862,6 +882,84 @@ static int optimize_main(int argc, char **argv) {
   execv(server, (char *const *)(uintptr_t)args);
   fprintf(stderr, "cannot start %s: %s\n", server, strerror(errno));
   return 1;
+}
+
+// Models that ran the 25 graded repairs with low reasoning and their draft
+// (docs/experiments.md#graded-repairs-on-larger-models), best first.
+static const struct {
+  const char *name;
+  int passed;
+} k_repaired[] = {{"Muse-Glimmer-1.5-30B-Quench4", 25},
+                  {"Qwen4-35B-A3B-abliterated-oQ4-mtp", 20},
+                  {"Qwen3.8-27B-4bit", 18}};
+enum { REPAIRED = sizeof k_repaired / sizeof *k_repaired, REPAIR_CONTEXT = 16384 };
+
+// The installed model to code with when nothing was calibrated here: the best
+// of k_repaired that fits, else the largest that calls tools. 0 or 1.
+static int coding_model(uint32_t capacity, char *dir, size_t size) {
+  qd_hardware hw, available;
+  if (cli_memory_budget(&hw, &available))
+    return 1;
+  uint32_t least = capacity ? capacity : REPAIR_CONTEXT;
+  qd_plan_options o = {.kv_nvfp4 = QD_KV_BF16, .mtp_depth = -1, .hardware = &hw,
+                       .capacity = least, .expert_bytes = QD_EXPERTS_ALL};
+  qd_found_model *models;
+  uint32_t count = qd_find_models(&models), best = count;
+  int best_rank = REPAIRED;
+  uint64_t largest = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    char name[PATH_MAX], error[512];
+    qd_model_name(models[i].dir, name, sizeof name);
+    int rank = 0;
+    while (rank < REPAIRED && strcmp(k_repaired[rank].name, name))
+      ++rank;
+    if (rank > best_rank || (rank < REPAIRED && rank == best_rank))
+      continue;
+    qd_plan_context *plan = qd_plan_open(models[i].dir, error, sizeof error);
+    if (!plan)
+      continue;
+    qd_memory_plan p;
+    if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && p.capacity == least &&
+        qd_plan_fit(&p, &available) == QD_FIT_YES && (rank < best_rank || p.weights > largest) &&
+        qd_policy_has(qd_provider_policy_for_arch(p.arch), QD_CAP_TOOLS)) {
+      best = i;
+      best_rank = rank;
+      largest = p.weights;
+    }
+    qd_plan_close(plan);
+  }
+  if (best < count)
+    snprintf(dir, size, "%s", models[best].dir);
+  free(models);
+  if (best == count) {
+    fprintf(stderr, "No installed model that calls tools fits with headroom at %u positions.\n"
+                    "Free memory in other apps, set a shorter --capacity, or download one we tested:\n",
+            least);
+    for (int i = 0; i < REPAIRED; ++i)
+      fprintf(stderr, "  %s\n", k_repaired[i].name);
+    return 1;
+  }
+  if (best_rank < REPAIRED)
+    fprintf(stderr, "Using %s, which fixed %d of 25 test repairs on a 48 GiB M5 Max.\n",
+            k_repaired[best_rank].name, k_repaired[best_rank].passed);
+  else
+    fputs("None of the models we tested on repairs is installed and fits. Using the largest one\n"
+          "that calls tools and fits. We have not tested how well it codes.\n", stderr);
+  return 0;
+}
+
+// The calibrated plan, or else a default that was not measured on this Mac.
+static int coding_plan(uint32_t capacity, int unnamed, int launch, const char *port) {
+  int rc = qd_coding_select(capacity, unnamed == RECOMMEND, launch, port);
+  if (rc >= 0)
+    return rc;
+  char dir[PATH_MAX];
+  if (coding_model(capacity, dir, sizeof dir))
+    return 1;
+  fputs("To choose by speed and repairs on this Mac, run tools/calibrate_coding.py MODEL --capacity N.\n",
+        stderr);
+  qd_plan_options o = {.kv_nvfp4 = QD_KV_BF16, .mtp_depth = -1, .capacity = capacity};
+  return optimize(dir, "coding", "auto", QD_REASONING_AUTO, o, port, launch, unnamed);
 }
 
 // The value of a [NAME=]VALUE option when it applies to the model called name.
@@ -1706,10 +1804,10 @@ int quench_cli_main(int argc, char **argv) {
         valid = 0;
     }
     if (valid)
-      return coding ? qd_coding_select((uint32_t)n, 1, 0, NULL) : recommend(n ? (uint32_t)n : 8192);
+      return coding ? coding_plan((uint32_t)n, RECOMMEND, 0, NULL) : recommend(n ? (uint32_t)n : 8192);
     fputs("usage: quench recommend [--capacity N] [--workload coding]\n"
           "Least planned memory at N positions (default 8192, minimum 4096).\n"
-          "For coding, select a verified local plan, optionally at exactly N positions.\n",
+          "For coding, use the fastest calibrated plan, or else the model we tested best.\n",
           help ? stdout : stderr);
     return help ? 0 : 2;
   }
