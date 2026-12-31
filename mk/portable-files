@@ -714,3 +714,5 @@ tools/adapter_bench.py
 tests/competitive_report_test.py
 tests/llama_cpp_compare_test.py
 tests/competitive_bench_test.py
+tools/stream_compare.py
+tests/stream_compare_test.py
