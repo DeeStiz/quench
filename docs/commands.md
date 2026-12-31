@@ -127,7 +127,7 @@ applies separately during calibration.
 
 ### Choose a model for coding
 
-On `main`, both commands work on a fresh install:
+Both commands work on a fresh install:
 
 ```sh
 build/quench recommend --workload coding
@@ -231,7 +231,7 @@ build/quench optimize QWEN4_MODEL --workload lean --reasoning-budget 64 --serve
 ```
 
 `--reasoning-budget auto` selects these defaults for each served model,
-including alternates. `--reasoning-budget coding` (on `main`) does the same,
+including alternates. `--reasoning-budget coding` (0.5.0 or later) does the same,
 except that Qwen3.8 27B, and other models with its template, get low effort.
 That took Qwen3.8 from
 [0 to 18 of 25 repairs](experiments.md#quench4-again-and-qwen38-with-low-reasoning),

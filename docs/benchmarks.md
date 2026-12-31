@@ -9,7 +9,7 @@ Use the [engine checks](#how-to-claim-a-result) for throughput claims.
 
 ## Recent results
 
-December 28–30, 2026 on a 48 GiB M5 Max. The [README tables](../README.md#measured-performance)
+December 28–31, 2026 on a 48 GiB M5 Max. The [README tables](../README.md#measured-performance)
 list rates by workload and build. The [trial files](#reading-the-trial-data)
 include runs excluded from timing. Use each report's baseline. These tests
 span several builds and do not constitute a rerun of every model on one revision.
@@ -19,6 +19,7 @@ span several builds and do not constitute a rerun of every model on one revision
 | Test | Observation | What the comparison covers |
 | --- | --- | --- |
 | [Qwen4 35B-A3B oQ4](experiments.md#qwen4-parallel-expert-down-in-default-mtp), December 28, automatic MTP | Non-copy decode rose from 218.50 to 219.93 IDs/s. Mean process time fell from 1,589 to 1,575 ms. | All 8,878 paired IDs matched. The separate HTTP check repeated two wrong JSON shapes on both builds. |
+| [Qwen4 oQ4 with 8-bit prompts](experiments.md#after-the-8-bit-kernels), 60,433 prompt tokens | First token after 7.99 s on average, and after 6.81 s in Splash 1.9.3. | Four prompts per engine, each after 40 s of rest, in mirrored order. Every answer was right. 8-bit prompts are [off by default](int8-prefill.md#qwen4s-accuracy). BF16 took [12.43 and 14.02 s](int8-prefill.md#qwen4) in an earlier, warmer test. |
 | [Qwen3.8 27B 4-bit](experiments.md#gateddeltanet-8-row-prefill-parallel-ple-copy-and-dropped-prefill-trials), 2,048 prompt tokens | Median first token fell from 2.4276 to 2.2857 s. Peak footprint was 15.08 GiB. | Three fresh processes per build, tuning off. All eight output IDs matched across six launches. |
 | [NemoChonk KS33mg](experiments.md#matrix-unit-indexed-sparse-attention-and-fp8-indexer-scoring), 3,072 prompt tokens, 16 GiB expert budget | First token took 3.4118 and 3.3298 s. Decode measured 55.42 and 55.92 tokens/s. | **Different outputs.** The fourth of 16 IDs changed in both orders. The 12.70× result measures one sparse attention kernel at a different shape. |
 | [Gemma 4 E2B MLX](experiments.md#short-verification-blocks-on-mlx-4-bit-weights), assistant and copies | Two-row verification fell from about 7.3 to 4.6 ms. Greedy decode moved from 285.7–286.7 to 289.8–290.2 tokens/s. | Five prompts, 96 IDs each. All 30 replies matched per process across greedy and sampled modes. The [parallel embedding copy](google-models.md#e2b-and-e4b) is a separate CPU test. |
@@ -1655,6 +1656,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 | [Coding requests on three engines](../benchmarks/coding-engines-2026-12-30.csv) | Compare within one `window` and task. | Later runs in window 2 were warmer. The engines wrote different text. |
 | [Qwen4 prompts in 8 bits](../benchmarks/qwen4-int8-prompts-2026-12-30.csv) | Compare `first_s` within one task. | The order was BF16, 8-bit, 8-bit, BF16, and the last run was warm. |
 | [Accuracy of those prompts](../benchmarks/qwen4-int8-accuracy-2026-12-30.csv) | Compare a setup's KL with the row that adds one rounding step. | 128 positions a text. Greedy replies are BF16's own and favour it. |
+| [Long Qwen4 prompts](../benchmarks/qwen4-long-prompts-2026-12-31.csv) | Compare `first_s` within one `series`. | `race` and `race-ahead` time servers after 40 s of rest. `builds` times the engine alone after 12 s. |
 | [Qwen4 from GGUF](../benchmarks/qwen4-gguf-2026-12-25.csv) | See how the published Q3_K file compares with the oQ4 model and llama.cpp on six prompts. | One sample each in a fixed order, without thermal and swap records. Not evidence for a small difference. |
 | [NemoChonk Nano MTP](../benchmarks/nemochonk-mtp-2026-12-26.csv) | Compare eligible pairs within a prompt at draft depth 3. Both first-round pairs saw swapouts. | [Timings and checks](experiments.md#december-26-2026-nemochonk-nano-gguf-companions). Blank difference indices mean all IDs matched. Pending means no final answer at 256 IDs. |
 | [NemoChonk Nano and llama.cpp](../benchmarks/nemochonk-gguf-2026-12-25.csv) | Use pairs with `pair_eligible=1` and compare within each prompt. Includes all input and output IDs. | [Timings and checks](experiments.md#december-25-2026-nemochonk-nano-gguf-and-llamacpp). The engines diverge. Pending means no final answer yet at 256 IDs. |

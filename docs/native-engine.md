@@ -379,7 +379,8 @@ private copies. Both paths charge the same parking budget.
 
 At 131,072 positions the attention caches take 3.19 GiB in BF16, which few
 conversations fill. Keys, values and index keys start with memory for 16,384
-positions and double when the conversation needs more, up to the capacity. Every
+positions and double when the conversation needs more, up to the capacity. A prompt
+asks for all it needs during its first chunk, so later chunks don't wait. Every
 graph that appends to the caches goes through `qd_db_append_rows`, which asks for the
 memory first, and so does a restore. The buffers are Metal placement sparse buffers
 that keep their address, so nothing is copied. The server log has a line for each step.

@@ -34,7 +34,7 @@ Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--o
 
 `--expert-memory GIB` keeps that much of a model's experts in memory and [reads the others from the SSD](ssd-experts.md) on MoE families with `QD_CAP_SSD_EXPERTS`. Without it, all are loaded.
 
-`--prefill auto|bf16|int8` sets the [prompt precision](int8-prefill.md) for Muse Glimmer; `bf16` is the default. The result's `prefill` field names the one that ran.
+`--prefill auto|bf16|int8` sets the [prompt precision](int8-prefill.md) for Qwen4 and Muse Glimmer; `bf16` is the default. The result's `prefill` field names the one that ran.
 
 ## Experimental Qwen4 KV backing
 
