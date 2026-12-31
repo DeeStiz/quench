@@ -489,7 +489,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--metallib") + 1], str(self.bin / "stages.metallib"))
         self.assertIn("--early-prefix-mark", argv)
         for flag, value in (("--capacity", str(capacity)), ("--kv-cache", "bf16"),
-                            ("--reasoning-budget", "auto" if reasoning == "auto" else None),
+                            ("--reasoning-budget", "coding" if reasoning == "auto" else None),
                             ("--dflash", expected["draft"]), ("--dflash-max-rows", "4" if draft else None)):
             if value:
                 self.assertEqual(argv[argv.index(flag) + 1], value)
@@ -642,7 +642,9 @@ class CliTests(unittest.TestCase):
             # The alias must use coding's automatic context sizing too.
             auto = ("optimize", name, "--workload")
             lean = self.quench(*auto, "lean")
-            self.assertEqual(lean.stdout, self.quench(*auto, "coding", "--reasoning-budget", "auto").stdout)
+            coded = self.quench(*auto, "coding", "--reasoning-budget", "auto")
+            self.assertEqual(lean.stdout, coded.stdout.replace("--reasoning-budget coding", "--reasoning-budget auto"))
+            self.assertIn("--reasoning-budget coding", coded.stdout)
             self.assertIn(detail, lean.stderr)
             options = [((), "auto"), (("--reasoning-budget", "unlimited"), None)]
             if name == "Qwen4-tiny":
@@ -653,6 +655,10 @@ class CliTests(unittest.TestCase):
                 self.quench(*args, "lean", *flags, "--serve", STUB_ARGS_ONLY="1")
                 served.append(cmd[1:])
         self.assertEqual(self.records("args"), served)
+        plans.write_model(self.models / "short", plans.QWEN35, plans.TENSORS)
+        for work, detail in (("lean", "none where supported, no"), ("coding", "low where supported, else none")):
+            r = self.quench("optimize", "short", "--workload", work, "--reasoning-budget", "auto")
+            self.assertIn(detail, r.stderr)
 
     def test_optimize_rejects_invalid_reasoning_before_launch(self):
         plans.write_model(self.models / "Qwen4-tiny", plans.qwen4_config(), plans.TENSORS)

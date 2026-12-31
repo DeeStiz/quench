@@ -17,7 +17,10 @@
 uint32_t qs_reasoning_default(const config *cfg, const model_slot *m, qc_thinking *thinking) {
   *thinking = m->thinking;
   qd_reasoning_profile profile = qd_reasoning_for(m->arch, cfg->reasoning_budget);
-  return qc_set_default_effort(thinking, profile.effort) ? 0 : profile.limit;
+  if (!qc_set_default_effort(thinking, profile.effort))
+    return profile.limit;
+  qc_set_default_effort(thinking, profile.otherwise);
+  return 0;
 }
 
 static json_t *describe_model(server *s, const model_slot *m, const qs_model_plan *plan,

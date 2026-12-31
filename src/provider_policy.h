@@ -21,9 +21,16 @@ typedef enum {
 typedef struct {
   const char *effort;
   uint32_t limit;
+  const char *otherwise; // for a checkpoint of the family without that effort
 } qd_reasoning_profile;
 
+// The model's own defaults instead of a number of tokens. Coding is auto with
+// the family's coding_effort.
 #define QD_REASONING_AUTO UINT32_MAX
+#define QD_REASONING_CODING (UINT32_MAX - 1)
+static inline int qd_reasoning_by_model(uint32_t budget) {
+  return budget >= QD_REASONING_CODING;
+}
 int qd_parse_reasoning_budget(const char *text, uint32_t *out);
 qd_reasoning_profile qd_reasoning_for(qd_arch arch, uint32_t budget);
 
@@ -50,6 +57,7 @@ typedef struct {
   uint8_t supports_tuning;
   uint8_t supports_reasoning_budget;
   qd_reasoning_profile short_answer;
+  const char *coding_effort; // where coding needs more than short_answer has
   uint8_t supports_compact_tools;
   uint8_t supports_omlx_tool_desc;
   uint8_t supports_early_mark;

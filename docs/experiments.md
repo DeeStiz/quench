@@ -176,6 +176,34 @@ paused 1.5 s between tasks, which client time leaves out.
   off at 1,024 tokens, so a higher limit may pass more. Memory pressure
   rose above normal with 1,220 swapouts, which rules out its 258.9 s.
 
+### Low reasoning on Qwen3.8 for coding only
+
+December 30, 2026, 48 GiB M5 Max. The repairs suggested low for Qwen3.8
+under `--reasoning-budget auto`, which Lean proofs and short answers share.
+Before the run, the rule was to keep thinking off for Lean if low lost more
+than one proof at 96 output tokens. One server ran the 4-bit model with its
+DFlash2 draft, 16,384 positions, BF16 KV and prefill, on a trial build where
+`auto` selected low. Each setting ran once, greedy, thinking off first.
+
+| Task | Output limit | Passed, off → low | Output tokens, off → low | Cut off, off → low |
+| --- | ---: | ---: | ---: | ---: |
+| 20 Lean proofs | 96 | 6 → 0 | 411 → 1,878 | 0 → 19 |
+| The same proofs | 384 | 6 → 1 | 411 → 7,280 | 0 → 18 |
+| 10 short tasks | 1,024 | 2 → 2 | 5,037 → 7,575 | 4 → 6 |
+
+**Kept: thinking off for `auto`.** Low spent almost every token reasoning
+and rarely reached a proof. Coding has its own value,
+[`--reasoning-budget coding`](commands.md#reasoning-defaults), which selects
+low for Qwen3.8 and matches `auto` everywhere else. `optimize MODEL
+--workload coding --reasoning-budget auto` and calibration use it.
+
+The Lean tasks were the first 8 easy, 6 intermediate, 4 repair and 2 long
+ones of the [pinned corpus](evaluation.md#lean-proof-tasks), first attempts
+only. The short tasks are `reasoning_bench.py --suite all`, which wants exact
+formats. The replies that finished but missed, four with thinking off and two
+at low, had a wrong value or format. The window started at nominal thermal
+state and reached fair during the short tasks, so no times are given.
+
 ### mlx-lm on the same Quench4 weights, not comparable
 
 mlx-lm `0.32.3.dev8+g0d4d3d04f` ran the same tasks at low reasoning without

@@ -163,7 +163,7 @@ wrote no profile. Recalibrate after a change to the grader digest.
 The tool asks `quench optimize MODEL --workload coding --calibration-plan`
 for the exact trial arguments and machine identity. This JSON mode requires
 `--capacity N`. By default it compares native reasoning and
-[`--reasoning-budget auto`](#reasoning-defaults) without an external
+[`--reasoning-budget coding`](#reasoning-defaults) without an external
 assistant. Add `--dflash DIR` to the calibration command to compare both
 settings with a draft as well. Optionally set `--dflash-max-rows N` to
 a supported verification width. When the deployment requires that draft,
@@ -206,7 +206,12 @@ build/quench optimize QWEN4_MODEL --workload lean --reasoning-budget 64 --serve
 ```
 
 `--reasoning-budget auto` selects these defaults for each served model,
-including alternates.
+including alternates. `--reasoning-budget coding` (on `main`) does the same,
+except that Qwen3.8 27B, and other models with its template, get low effort.
+That took Qwen3.8 from
+[0 to 18 of 25 repairs](experiments.md#quench4-again-and-qwen38-with-low-reasoning),
+but [cost it Lean proofs](experiments.md#low-reasoning-on-qwen38-for-coding-only).
+With `--workload coding`, `optimize` turns `auto` into `coding`.
 
 | Model | Effort | Reasoning token target |
 | --- | --- | --- |

@@ -58,7 +58,7 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     if (!strcmp(a, "--stable-tool-context")) { cfg->stable_tool_context = 1; continue; }
     if (!strcmp(a, "--reasoning-budget")) {
       if (budget_set || qd_parse_reasoning_budget(value, &cfg->reasoning_budget))
-        return usage_exit("--reasoning-budget requires auto, unlimited or 1-1048576, once");
+        return usage_exit("--reasoning-budget requires auto, coding, unlimited or 1-1048576, once");
       budget_set = 1;
       ++i;
       continue;

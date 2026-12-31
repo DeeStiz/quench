@@ -126,7 +126,7 @@ static void command(const machine *m, const choice *c, const char *port, const c
   }
   if (c->automatic) {
     args[n++] = "--reasoning-budget";
-    args[n++] = "auto";
+    args[n++] = "coding";
   }
   n = qd_coding_flags(c->memory.arch, args, n);
   if (port) {

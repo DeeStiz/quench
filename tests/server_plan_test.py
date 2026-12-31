@@ -261,7 +261,7 @@ class ServerPlanFlag(unittest.TestCase):
 
     def test_launch_reasoning_options(self):
         base = (self.q35, "--plan", "--plan-memory-gib", 16, "--reasoning-budget")
-        for flag in ("auto", "unlimited"):
+        for flag in ("auto", "coding", "unlimited"):
             plan, r = self.server(*base, flag)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertTrue(plan["starts"])
