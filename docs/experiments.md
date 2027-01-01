@@ -5953,6 +5953,22 @@ The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-80
 
 The 24-core Mac now takes 1.20 s to the first token on 512 tokens and 4.18 s on 2,048, down from 1.43 and 7.17 s on 0.3.4. Every chunk matched 128 of 128 tokens. Its first three server starts took 78, 36 and 7 s, so a search that runs out of time stops coming back.
 
+#### 0.5.0 on an M1 Max
+
+The [32-core M1 Max](https://github.com/DeeStiz/quench/issues/51#issuecomment-8275358508) ran the released 0.5.0 (`dced40f5f8eb`) on macOS 27.3.1 with the same checkpoint (`48030b15c0f5`), BF16 KV, no draft, thermal state nominal and no swap written. `quench bench`, three rounds:
+
+| Prompt | First token (s) | Prompt tokens/s | Reply tokens/s | Matching |
+| --- | --- | --- | --- | --- |
+| 512 | 0.974 | 525.7 | 62.5 | 128/128 |
+| 2,048 | 2.991 | 684.7 | 59.6 | 128/128 |
+| 8,192 | 12.119 | 676.0 | 59.2 | 128/128 |
+| 32,768 | 49.016 | 668.5 | 58.3 | 128/128 |
+
+- 512 and 2,048 tokens took 0.98 and 3.03 s on 0.3.5. The two longer prompts had not been timed on this Mac.
+- `quench diagnose` matched 128 of 128 tokens at chunks of 4, 5, 9, 512 and 2,048. Chunk 9 took 5.75 s in its one round, down from 7.26 on 0.3.5. Chunks 4 and 5 took 8.99 and 12.02 s.
+- `quench qualify` chose matrix kernels for all 14 groups.
+- `--prefill int8` stayed in BF16, because the GPU has no integer matrix units.
+
 ### 8x8 blocks for Muse Glimmer's prompt attention
 
 **Kept: Muse Glimmer's prompt attention, and its assistant's, multiply 8×8 blocks directly in the matrix library** (`src/head_blocks.h`). LFM3 and the shared decoder's 128-channel models use the same kernels. [An M1 Max](#glimmers-new-attention-on-an-m1-max) reads a 16,120-token prompt twice as fast with it. The native and scalar libraries are byte for byte the same as before.
