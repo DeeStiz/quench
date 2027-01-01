@@ -1,5 +1,6 @@
 // Optional OpenCode v2 session hook. Only changes the outgoing Glimmer context.
-const model = "Muse-Glimmer-1.5-30B-INT4"
+// The two Glimmer files it was tested with. Any other model keeps its full text.
+const models = new Set(["Muse-Glimmer-1.5-30B-INT4", "Muse-Glimmer-1.5-30B-Quench4"])
 const guide = "For large documentation, search for relevant headings first and use read with offset and limit. A preview omits lines. Read the needed ranges before relying on them. Reuse evidence already in context."
 
 function uniqueRules(text, seen) {
@@ -150,7 +151,7 @@ function repeatedLines(input, value, byPath) {
 const crowded = new Set()
 
 export function reduceContext(ctx, phase = "context", stable = false) {
-  if (ctx.model?.providerID !== "quench" || ctx.model.id !== model) return
+  if (ctx.model?.providerID !== "quench" || !models.has(ctx.model.id)) return
   const seen = new Set()
   for (const part of ctx.system) {
     if (typeof part.text === "string") part.text = uniqueRules(part.text, seen)

@@ -2,6 +2,31 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Documentation previews on Glimmer Quench4
+
+January 1, 2027 on the 48 GiB M5 Max with macOS 27.3, OpenCode 2.6.6 and the
+live server at `dced40f5`. When the model reads a large document whole, the
+[Glimmer hook](muse-glimmer.md#optional-opencode-context-hook) sends a preview
+and the headings that follow it. Until now it did so only for the INT4 file.
+
+**Kept: Quench4 gets the hook too.** Nine questions and two small edits on this
+repository's own documents each ran once without and once with the hook, every
+time in a new session and with the order alternating:
+
+| Hook | Right | Time | Requests | New prompt tokens | Sum to first tokens | Longest prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 11 of 11 | 328 s | 36 | 151,018 | 208 s | 30,527 |
+| On | 11 of 11 | 274 s | 46 | 90,781 | 125 s | 15,173 |
+
+After a preview the model asked for the lines it needed, which takes another
+request. Seven tasks finished sooner with the hook. In the other four the model
+had searched first without it, so the hook had little or nothing to shorten.
+Each is one run, on one repository.
+
+[Summaries](#opencode-summaries-that-reuse-the-conversation) still reuse the
+conversation. After a session with seven file reads, the summary prompt reused
+33,676 of its 34,240 tokens and took 1.04 s to the first one.
+
 ## OpenCode summaries that reuse the conversation
 
 January 1, 2027 on the 48 GiB M5 Max with macOS 27.3, OpenCode 2.6.6 and the
