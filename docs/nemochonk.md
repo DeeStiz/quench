@@ -64,6 +64,10 @@ For ordinary replies, start with `--nemo-mtp 1` or `2`. Three drafts were slower
 
 ## C reader, tokenizer and memory plan
 
+The [planning trials](performance-trials.md#planning-time) time metadata
+reads and capacity probes. For inference with the same GGUF, see the
+[expert cache measurements](performance-trials.md#packing-mixed-gguf-experts).
+
 This step adds everything that needs no GPU: the family registration, a checked reader for Mistral's consolidated format, the tekken tokenizer, the v15 chat format and a memory plan with requantised variants. It was written from the mistral-common and vLLM (`mistral/Mistral5-NemoChonk-Preview` @`16916ca8`) sources, read only.
 
 The checkpoint is `~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL`: `params.json`, `consolidated.safetensors.index.json` with four shards, and `tekken.json`. There is no `config.json`.

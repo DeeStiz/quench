@@ -86,6 +86,9 @@ For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process 
 
 ### Tokenized chat segments
 
+This is reuse across requests. The separate [tokenizer trial](performance-trials.md#tokenization)
+measured repeated pieces within a single call.
+
 Qwen4, Qwen4-Exp, Inkling-2, Muse Glimmer, Mistral 5 and Mistral Small 4 can reuse token IDs for unchanged
 segments of the last rendered request. Each segment must match at the same
 position, byte for byte, with the same special-token handling. Chat and
@@ -150,6 +153,10 @@ client attempts to change that capacity. Precision stays fixed for the
 process, and recordings pin the selected format instead of the profile path.
 
 ### Memory planning
+
+The [catalog planning trial](performance-trials.md#planning-time)
+timed `--plan` in fresh processes. Its elapsed times exclude listening
+for requests, loading the selected model and generating the first reply.
 
 The server plans each LLM with the [memory planner](memory-planning.md) behind `quench check`, using the capacity, chunk, KV format and drafts it opens the model with. Plans read `config.json` and the safetensors headers only ([`src/server_plan.c`](../src/server_plan.c)).
 

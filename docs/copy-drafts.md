@@ -51,6 +51,10 @@ Nemotron-H, Qwen3.5 (plain checkpoints, MoE, Dust 9B and Sabi-Noema LoopRes) and
 
 On NemoChonk, `--nemo-mtp` replaces copied drafts. In the [converted checkpoint test](experiments.md#mtp-drafts-from-nemochonks-own-head), copies won both file repeats, one MTP draft won prose and two won code. All 240 output IDs per reply and the final logits matched plain decoding. Gemma 4 [tries copies first](google-models.md#draft-model) when an assistant is installed.
 
+The [combined copy and MTP experiment](performance-trials.md#reusing-prompt-and-draft-work)
+has no paired resident result yet. The mixed-expert SSD timings used
+plain decoding or copies alone.
+
 A step forwards the last ID plus the copied IDs in one graph of at most eight rows. Every row goes through the final norm, the head and `vocab_argmax_rows_p1/p2`. These are the same kernels a one-row step uses (`ink_affine_q4_rN` and `q35_affine_linear` compute each row independently). Qwen3.5's [decode kernels](server-api.md#qwen35-decode-kernels) have an eight-row form, and for 4-bit MLX weights with BF16 scales also two- and four-row forms, that perform the same operations in the same order for each row. Row r's logits are therefore the logits plain decoding would see after the block's first r + 1 IDs. Greedy picks read row r's ID. Seeded sampling draws once per emitted ID, in order, from row r's logits. The draws and the recorded presence history are the ones plain decoding makes. If the stream callback replaces an ID, the block ends as on a rejection.
 
 Verifying k rows moves the recurrent state through all k. After j accepted rows the state must equal the state after exactly j rows:

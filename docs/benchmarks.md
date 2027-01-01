@@ -14,6 +14,10 @@ list rates by workload and build. The [trial files](#reading-the-trial-data)
 include runs excluded from timing. Use each report's baseline. These tests
 span several builds and do not constitute a rerun of every model on one revision.
 
+For development builds after 0.5.0, see the [separate trial record](performance-trials.md).
+Its comparisons use the same Mac and baseline. They cover fixed input
+and output checks, with no new score for task completion.
+
 ### Prompt and decode measurements
 
 | Test | Observation | What the comparison covers |
@@ -42,6 +46,7 @@ and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blo
 | [Qwen3.5 4B, 25 repairs](experiments.md#coding-regressions-and-prompt-reuse) | Both builds passed 6/25 with 11,758 output tokens each. Client time per success was 8.73 and 8.74 s. | All 185 turns matched. Only one pair stayed cool. With long history both passed 0/4, so time per success is undefined. |
 | [Qwen3.8 27B IQ3_S, four repairs](experiments.md#four-gguf-repairs) | Quench, llama.cpp and Splash solved the same 3/4, each generating 1,439 tokens. | Different draft settings and warm runs rule out a speed ranking. |
 | [Glimmer Quench4 with assistant](experiments.md#local-coding-calibration) | Native xhigh passed 2/4 at 10.62 s per success. Low passed 4/4 at 3.92 s per success. | Repeated in reverse order. This four-task calibration applies to that setup at 32,768 positions. |
+| [Qwen4 8-bit prompts, 25 repairs](experiments.md#qwen4-graded-repairs-with-8-bit-prompts) | 8-bit passed 22/25 twice against 20/25 twice in BF16, with four tasks gained and two lost. | Same build `a6b1dcb0`; each precision repeated its replies exactly. Thermal state differed, so no speed claim. |
 | [Qwen4 file selection](experiments.md#qwen4-file-selection) | With the reminder, steps and unlimited both chose 12/12 files correctly. Without it, unrestricted reasoning chose 5/12. | The prompts informed the wording. The unrestricted control also passed all 16 independent probes. |
 | [Stable tool context](experiments.md#file-reads-with-a-changing-catalog) | Uncached tokens fell from 28,744 to 6,055. Four reads took 4.84–5.02 s with the baseline and 1.10 s with the option. | Two orders, correct answers throughout. Sorting and read compaction were tested together. The option changes the prompt. |
 | [Qwen4 pause and resume](experiments.md#reusing-a-paused-prompt) | Reuse rose from 0 to 512 prompt IDs. Paused state grew from 73 to 135 MiB. | One latency observation per build. Other adapters and sliding-cache retries are in the report. |
@@ -1652,7 +1657,11 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Inference](../benchmarks/next-inference-2026-12-31.csv) and [answer digests](../benchmarks/next-answers-2026-12-31.csv) after 0.5.0 | Pair by workload, model, KV, expert budget and run. [Arm definitions](performance-trials.md#how-to-read-the-runs) vary by experiment. | A matching final row does not test all earlier score rows. |
+| [Planning](../benchmarks/next-planning-2026-12-31.csv) and [expert slots](../benchmarks/next-slots-2026-12-31.csv) | Compare within one series and set of simulated limits. [Settings](performance-trials.md#planning-time) | A plan for an 8 GiB Mac supplies no timing on that Mac. |
+| [Encoding](../benchmarks/next-encoding-2026-12-31.csv) | Match each checkpoint and case. [Timing boundaries](performance-trials.md#tokenization) | The batch digest spans seven cases. RSS covers the whole process. |
 | [Repair runs on larger models](../benchmarks/repair-runs-2026-12-30.csv) | One row per run. [Three models](experiments.md#graded-repairs-on-larger-models) at 1,024 output tokens per request. `files_correct` counts correct final files whatever the closing reply. | The mlx-lm row is incomplete, and its tool parser removed the indentation the tasks need. Don't use it as a score. |
+| [Qwen4 repairs with 8-bit prompts](../benchmarks/repair-runs-2026-12-31.csv) | One row per run, with a `prefill` column. [BF16 and 8-bit](experiments.md#qwen4-graded-repairs-with-8-bit-prompts) at 1,024 output tokens per request. | Thermal state differed between runs; don't use the client times as a speed comparison. |
 | [Repair runs](../benchmarks/repair-runs-2026-12-29.csv) | Match `stock` and `candidate` within workload, suite and run number. [Qwen3.5 4B](experiments.md#coding-regressions-and-prompt-reuse) used 256 output tokens per request, [Qwen3.8 GGUF](experiments.md#four-gguf-repairs) used 512. | Use `timed_pair=1` only for client timing. Thermal 0 is nominal, 1 is fair. Exclusions apply to the pair. `peak_bytes` samples the server process. Competitor footprints can exclude worker processes. |
 | [Tool context](../benchmarks/tool-context-2026-12-29.csv) | Sum `client_s` and `uncached_tokens` over four turns per run. Compare `stable=0` with `stable=1` within pair 1 or 2. | [Post-merge verification](experiments.md#file-reads-with-a-changing-catalog) has no baseline. `first_token_s` measures the first streamed fragment. |
 | [NemoChonk drafts](../benchmarks/nemochonk-mtp-2026-12-29.csv) | Compare the same prompt and weight layout across [draft policies](experiments.md#mtp-drafts-from-nemochonks-own-head). | One run per setting. The 22 GiB expert budget changes residency. The oQ4e test covers the head layout only. |

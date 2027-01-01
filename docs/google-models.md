@@ -235,6 +235,10 @@ A [later E2B MLX test](experiments.md#short-verification-blocks-on-mlx-4-bit-wei
 
 ## Decode kernels
 
+For GGUF Q4_K and Q6_K, the [12B projection trial](performance-trials.md#gemma-4-packed-decode)
+reports decode and overall request time separately. The following
+describes the shipped kernels.
+
 On dense checkpoints and on 26B-A4B MoE (`hidden <= 4096`) whose matrices use 3, 4, 5, 6 or 8-bit codes in groups of 32, 64 or 128, decode steps and copied-draft verification use [`src/gemma4_step.metal`](../src/gemma4_step.metal) (with `gemma_step_moe_prep` / `gemma_step_join_moe` for 26B-A4B, raising decode from [128.1 to 152.9 tok/s](experiments.md#mlxgguf-formats-gemma-4-moe-fused-decode-qwen38-dflash2-nax-verify-and-parallel-gguf-load)). The norms, the GELU gate and the residual adds of a step run inside the projections beside them, on the products that the [Qwen3.5 decode kernels](server-api.md#qwen35-decode-kernels) use. A layer has nine stages that wait for an earlier one, against fifteen before. With 4-bit weights, blocks of up to two and up to four rows have [smaller kernels](experiments.md#short-verification-blocks-on-mlx-4-bit-weights) than those of five to eight. Prompts keep their kernels.
 
 A layer whose gate and up matrices have different widths or group sizes, or an MoE model with `hidden > 4096` or per-layer inputs, keeps the row kernels for the whole file.

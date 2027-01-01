@@ -417,7 +417,7 @@ Dated reports are in the [archive](docs/archive/README.md): the December audits,
 
 ## Remaining work
 
-Open work is in one list: [Next](docs/current-status.md#next). [Experiments](docs/experiments.md) has what was tried and dropped.
+[Next](docs/current-status.md#next) lists open work. [Experiments](docs/experiments.md) records decisions. The [performance trials after 0.5.0](docs/performance-trials.md) cover development builds and leave the release measurements above unchanged.
 
 ---
 
