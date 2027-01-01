@@ -91,6 +91,33 @@ That is 0.10 s on average, and one of the four rounds showed no gain. The waits 
 - **Chunks of 4,096 tokens.** The engine refuses them, and an earlier trial was slower and changed output.
 - **`QUENCH_GROWING_KV=off`.** 8.41 s against 8.40.
 
+## Qwen4 graded repairs with 8-bit prompts
+
+December 31, 2026 on the 48 GiB M5 Max with macOS 27.3, build
+[`a6b1dcb0`](https://github.com/DeeStiz/quench/commit/a6b1dcb04269). Fresh
+isolated servers on port 18296 in the order BF16, 8-bit, 8-bit, BF16, each
+with the oQ4 model, the r12 DFlash2 draft (8 rows), 16,384 positions, BF16
+KV, `--reasoning-budget auto`, `--early-prefix-mark`, `--no-autotune`, and
+greedy streamed requests of 1,024 output tokens after an eight-token warmup.
+The [run summaries](../benchmarks/repair-runs-2026-12-31.csv) list the
+passing cases and a hash of each run's IDs.
+
+| Prompt precision | Passed | Final files correct | Output tokens | Client time |
+| --- | ---: | ---: | ---: | ---: |
+| BF16, both runs | 20/25 | 20 | 8,148 | 54.8, 67.5 s |
+| 8-bit, both runs | 22/25 | 22 | 6,012 | 40.9, 45.1 s |
+
+Both runs of one precision matched every prompt hash, output ID and stop
+reason, and the BF16 trace matched the [December 30 run](#graded-repairs-on-larger-models)
+(`abeb01ff…`). Against BF16, 8-bit passed `retry`, `rounding`, `distribution`
+and `wallet`, and failed `nibbles` and `quotient`; `clip` failed on both. Four
+gained and two lost is within the suite's noise (McNemar p = 0.69); the net is
++2. The first BF16 and the first 8-bit run started at nominal thermal state
+and the later ones at fair, so the client times are not a speed comparison;
+[the prompt timings](#qwen4-prompts-on-8-bit-inputs) cover speed. The
+published Q3_K GGUF file still needs a
+[longer accuracy check](int8-prefill.md#qwen4s-accuracy).
+
 ## Coding requests on Quench, Splash and oMLX
 
 December 30, 2026 on the 48 GiB M5 Max, macOS 27.3: Quench 0.5.0 at [`518872d0`](https://github.com/DeeStiz/quench/commit/518872d0), [Splash](https://github.com/incoai/splash) 1.9.3 and [oMLX](https://github.com/jundot/omlx) 0.8.9, each with the r12 DFlash2 draft, a fresh server per run and the greedy requests of `tools/coding_bench.py` plus a hidden number in a 60,429-token prompt ([data](../benchmarks/coding-engines-2026-12-30.csv)). Every graded reply was right. The engines wrote different text, so tokens per second also depend on what each could draft.
