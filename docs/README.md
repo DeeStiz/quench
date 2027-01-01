@@ -65,7 +65,7 @@ Start with [current status](current-status.md), [supported models](runtime.md#ru
 | Document | Covers |
 | --- | --- |
 | [experiments.md](experiments.md) | Measured results and decisions, including [Lean profiles](experiments.md#reasoning-defaults-for-lean) and [retries](experiments.md#lean-proofs-with-one-retry) |
-| [performance-trials.md](performance-trials.md) | Post-0.5.0 planner improvements, inference experiments, quality limits and excluded runs |
+| [performance-trials.md](performance-trials.md) | December 31 planner improvements (in 0.5.0), inference prototypes (not in it), quality limits and excluded runs |
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
 | [roadmap-models.md](roadmap-models.md) | Format/decoder history and bring-up specs for remaining targets (`GLM-5.4`, Laya and DeepSeek-V4.1) |
 | [benchmarks.md](benchmarks.md) | [Recent results](benchmarks.md#recent-results), acceptance rules, Core AI embedding measurements and [how to read the CSVs](benchmarks.md#reading-the-trial-data) |

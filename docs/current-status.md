@@ -22,7 +22,7 @@ The [README](../README.md#measured-performance) has one table of headline speeds
 | --- | --- |
 | How long does it take to plan the model catalog? | [Revised reader at 32 and 48 GiB](experiments.md#planning-a-catalog-with-gemma-4-companions) and [earlier runs at five limits](performance-trials.md#catalog-discovery) |
 | Which recent tests matched all output IDs? | [December 28–31 results and limits](benchmarks.md#recent-results) |
-| How did the next-release prototypes compare with 0.5.0? | [Paired measurements and exclusions](performance-trials.md), [decisions](experiments.md#performance-trials-after-050) |
+| How did the December 31 prototypes compare with the build before them? | [Paired measurements and exclusions](performance-trials.md), [decisions](experiments.md#performance-trials-december-31) |
 | How much time did each successful repair take? | [Three larger models](experiments.md#graded-repairs-on-larger-models), [Glimmer calibration](experiments.md#local-coding-calibration) and [Qwen3.5 regression runs](experiments.md#coding-regressions-and-prompt-reuse) |
 | What changed when a client reordered its tools? | [Four repeated reads](experiments.md#file-reads-with-a-changing-catalog) |
 | How do the chat models compare on one prompt, and with mlx-lm? | [Seven models on 4,096 tokens](experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt) |
@@ -102,10 +102,10 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 
 ### Speed
 
-#### Performance work after 0.5.0
+#### Performance work from December 31
 
 The [catalog and layout improvements](experiments.md#planning-a-catalog-with-gemma-4-companions)
-and [stream comparison tool](../tools/stream_compare.py) are in the tree.
+and [stream comparison tool](../tools/stream_compare.py) are in 0.5.0.
 The [inference trials](performance-trials.md) remain experimental. Use
 the same pinned inputs on both sides when resuming.
 

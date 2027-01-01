@@ -1,9 +1,9 @@
-# Performance trials after 0.5.0
+# Performance trials, December 31, 2026
 
-December 31, 2026 · Apple M5 Max, 48 GiB, macOS 27.3, internal SSD
+Apple M5 Max, 48 GiB, macOS 27.3, internal SSD
 
 **What landed.** The [planner changes](#planning-time) and the
-[comparison tool](../tools/stream_compare.py) are in the tree.
+[comparison tool](../tools/stream_compare.py) are in 0.5.0.
 The inference and per-call tokenizer results below describe prototypes.
 Their remaining checks are [listed separately](current-status.md#next).
 
@@ -20,7 +20,8 @@ changes overlap. Their percentages cannot be added together.
 
 These comparisons use separate development builds based on
 [`19ef1ab2`](https://github.com/DeeStiz/quench/commit/19ef1ab2dd6b2cf0fd00f20f8b1e626ae46c2c9c).
-They do not change 0.5.0, its defaults or its published speed table.
+The prototypes are not in 0.5.0. Its defaults and published speed table
+are unchanged.
 A planner limit, an expert cache budget and the amount of RAM in a Mac
 describe three different things. Every timing below came from the same
 48 GiB Mac. No other chip or physical memory size was timed.
@@ -52,7 +53,7 @@ coverage of every score row, or equivalence across all seeds.
 
 ### How to read the runs
 
-- A is the 0.5.0 source baseline. B is the individual candidate in each
+- A is the baseline at `19ef1ab2`. B is the individual candidate in each
   section. Gemma also has C and D. Match the workload, checkpoint, KV,
   expert budget and run number. Two-way order alternated AB and BA.
   Gemma ran ABCD then DCBA. Each letter starts a fresh `stream_cli`

@@ -143,11 +143,11 @@ oMLX was short of memory and read the n-gram table from the SSD.
 
 Splash is fastest on the plain 4-bit file and Quench on oQ4. Quench read every long prompt later. [8-bit prompts](#after-the-8-bit-kernels) narrow that gap, which is larger than these warm runs suggest.
 
-## Performance trials after 0.5.0
+## Performance trials, December 31
 
-December 31, 2026. [Measurements and limits](performance-trials.md)
-cover individual prototypes based on `19ef1ab2`. The planning changes
-and comparison tool are in the tree. The inference experiments stopped
+[Measurements and limits](performance-trials.md) cover individual
+prototypes based on `19ef1ab2`. The planning changes and comparison
+tool are in 0.5.0. The inference experiments stopped
 before integrated qualification. The release defaults are unchanged.
 
 - **Keep for further checks.** [Packing mixed GGUF experts](performance-trials.md#packing-mixed-gguf-experts)
@@ -491,7 +491,7 @@ worked on ten of Quench's own Python tools with Qwen4 35B A3B oQ4 and the
 r12 draft on a 48 GiB M5 Max. Each tool had one wrong operator or constant
 that made its test suite fail. OpenCode fixed it, then in a second message
 added three docstrings and reread the file. Without the option it ran on
-the live 0.5.0 server, with the option on this build. Sampling was on, so
+the live server (`260958a1`), with the option on `33780107`. Sampling was on, so
 the sessions took different paths.
 
 | | Without | With |

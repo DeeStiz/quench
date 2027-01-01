@@ -4,7 +4,7 @@ Evidence for each speed idea we have looked at: open, shipped or closed. [Next](
 
 ## What the record says first
 
-The [post-0.5.0 trials](experiments.md#performance-trials-after-050)
+The [December 31 trials](experiments.md#performance-trials-december-31)
 separate end-to-end results from individual kernel timings. No change
 to the release selector has been qualified.
 
