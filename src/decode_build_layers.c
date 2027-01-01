@@ -574,11 +574,48 @@ static uint32_t direct_linear(qd_model *m, coded x, const affine *a, uint32_t ro
   return y;
 }
 
+// Trial (QUENCH_INT8_SCALE256=1): one scale for each 256 weights and one step
+// for each 256 inputs. Each chunk re-rounds the weights it multiplies into
+// scratch, so no second copy of the model is kept.
+static int scale256(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *v = getenv("QUENCH_INT8_SCALE256");
+    on = v && v[0] == '1' && !v[1];
+  }
+  return on;
+}
+
+static coded code_rows256(qd_model *m, uint32_t x, uint32_t k, uint32_t rows) {
+  uint32_t whole = (rows + 63) / 64 * 64;
+  coded c = {.rows = whole};
+  c.codes = qd_db_alloc(m, (uint64_t)whole * k);
+  c.steps = qd_db_alloc(m, (uint64_t)whole * (k / 256) * 4);
+  OP(m, "int8_direct_pack256", B(x, c.codes, c.steps), P(k, whole), k / 256, rows, 1, 32);
+  return c;
+}
+
+static uint32_t direct_linear256(qd_model *m, coded x, const affine *a, uint32_t rows) {
+  uint32_t weights = qd_db_alloc(m, (uint64_t)a->k * a->n);
+  uint32_t scales = qd_db_alloc(m, (uint64_t)(a->k / 256) * a->n * 4);
+  OP(m, "int8_direct_requant256", B(a->w, a->s, a->b, weights, scales), P(a->k, a->n, a->group),
+     a->k / 256, a->n, 1, 256);
+  uint32_t y = qd_db_alloc(m, (uint64_t)tile_rows(rows) * a->n * 2);
+  OP(m, "int8_direct_q8_256", B(x.codes, weights, scales, y, x.steps), P(a->k, a->n, rows, x.rows),
+     a->n / 64, x.rows / 64, 1, 128);
+  return y;
+}
+
 // A projection of a chunk's x, whose codes c gets with the first that takes them.
 static uint32_t chunk_linear(qd_model *m, uint32_t x, coded *c, const affine *a, uint32_t rows,
                              int where) {
   if (!direct_chunk(m, rows) || !direct_fits(a))
     return qd_db_linear_large(m, x, a, rows, where);
+  if (scale256()) {
+    if (!c->rows)
+      *c = code_rows256(m, x, a->k, rows);
+    return direct_linear256(m, *c, a, rows);
+  }
   if (!c->rows)
     *c = code_rows(m, x, a->k, rows, 0);
   return direct_linear(m, *c, a, rows);

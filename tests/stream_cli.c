@@ -17,6 +17,8 @@
 //   Add "plain": true to open for no drafts at all.
 //   Add "dump": PATH to write the BF16 logits behind each output ID (uint16,
 //   one row of the vocabulary per ID). Open the engine without drafts for it.
+//   Add "force_ids": [...] to hold the reply to these IDs; with "dump" that
+//   scores a fixed continuation.
 //   {"close": true}
 // and prints one JSON result line per request.
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
@@ -105,6 +107,30 @@ static const uint32_t *hold_mask(void *context, uint32_t vocab) {
       h->bits[id / 32u] |= 1u << id % 32u;
   h->masks++;
   return h->bits;
+}
+
+// "force_ids": [...] holds the reply to these IDs, in order. With "dump" and
+// "plain", the dump then holds the scores behind each given ID.
+typedef struct {
+  uint32_t *ids, count, at;
+  uint32_t *bits;
+} forced;
+
+static int forced_accept(void *context, uint32_t id) {
+  forced *f = context;
+  if (f->at < f->count && id != f->ids[f->at])
+    return 0;
+  f->at += f->at < f->count;
+  return 1;
+}
+
+static const uint32_t *forced_mask(void *context, uint32_t vocab) {
+  forced *f = context;
+  free(f->bits);
+  f->bits = calloc((vocab + 31u) / 32u, sizeof *f->bits);
+  if (f->bits && f->at < f->count && f->ids[f->at] < vocab)
+    f->bits[f->ids[f->at] / 32u] |= 1u << f->ids[f->at] % 32u;
+  return f->bits;
 }
 
 static double seconds(void) {
@@ -344,6 +370,13 @@ int main(void) {
         held.every = (uint32_t)json_integer_value(hj);
         q.constraint = &constraint;
       }
+      forced force = {0};
+      const qd_constraint force_constraint = {&force, forced_accept, forced_mask};
+      json_t *fj = json_object_get(c, "force_ids");
+      if (fj && !hj) {
+        force.ids = array(fj, &force.count);
+        q.constraint = &force_constraint;
+      }
       int measure = json_is_true(json_object_get(c, "measure"));
       int initial_thermal = measure ? stage_thermal() : 0;
       qd_engine_result r;
@@ -474,6 +507,8 @@ int main(void) {
       free(ids);
       free(split);
       free(stop);
+      free(force.ids);
+      free(force.bits);
     }
     fflush(stdout);
     json_decref(c);

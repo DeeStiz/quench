@@ -58,6 +58,23 @@ GPU seconds for that prompt with `quench-generate --profile-prefill`, one operat
 - **Compiler bug on macOS 27.3.** A `continue` for rows past the end inside `hc_up_int8`'s loop corrupted the sums of other rows and gave nonfinite scores. Clamping the row number instead is right, and faster.
 - **Dropped, slower or no gain:** weight offsets as a separate product, 128 by 64 tiles, 32 by 32 and 64 by 32 tiles, loading a dense tile's tables one group ahead, starting several products before folding them, and Glimmer's staged group-64 kernel (47 TFLOPS). One fold for each 256 inputs was faster, at 0.66 ms against 0.83 for the largest projection, but needs weights rounded again to one scale.
 
+### One scale for each 256 weights
+
+December 31, 2026, branch `perf/int8-scale256`, behind `QUENCH_INT8_SCALE256=1`. The dense 8-bit projections of a prompt chunk re-round their weights into scratch with one scale for each 256, code their inputs with one step for each 256 and fold four 64-input integer products at once. No second copy of the weights is kept.
+
+**Kernels.** `tests/int8_direct_gpu_test.c` matches a scalar reference bit for bit. One window, ten repeats: 1.612 → 0.722 ms on 2048 × 8192 at 2,048 rows, 0.588 → 0.519 ms on 4096 × 2048, and 3–60% less on 64-row shapes. On synthetic weights with outliers the result is 2% from the exact product, against 0.25% with a scale for each 64.
+
+**Scores on the oQ4 model.** `tools/prompt_scores.py` read six texts of this repository at `a6b1dcb0` (3,000 to 60,000 prompt IDs), then forced the next 128 IDs of each and compared every score row with BF16 ([data](../benchmarks/qwen4-int8-scale256-scores-2026-12-31.csv)). A second BF16 process repeated the reference bit for bit.
+
+| Prompt path | Mean KL | Likelihood, mean NLL (BF16 1.5188) | Top choice changed |
+| --- | ---: | ---: | ---: |
+| 8-bit, one scale per 64 | 0.0170 | 1.5143 | 43 of 768 |
+| 8-bit, one scale per 256 | 0.0177 | 1.5237 | 52 of 768 |
+
+Both sit at this model's own rounding noise (about 0.015, [above](#qwen4-prompts-on-8-bit-inputs)), so the coarser scale costs no measurable accuracy here.
+
+**Speed is not settled.** The runs went BF16, 8-bit, 256, BF16 in one process each. On the four shorter texts, all at nominal thermal state, the first ID came 7–13% sooner than with today's 8-bit (for example 2.18 against 2.39 s at 16,000 IDs). At 30,000 and 60,000 IDs the GPU had reached fair and the 256 path was 1–2% slower (9.38 against 9.21 s). Repeat it cooled and in mirrored order before drawing a conclusion. Re-rounding the weights in every chunk also costs time that a kept copy would not.
+
 ### After the 8-bit kernels
 
 December 30 and 31, 2026, on the oQ4 file with 8-bit prompts.
