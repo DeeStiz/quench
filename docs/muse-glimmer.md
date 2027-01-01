@@ -487,8 +487,9 @@ sampling and callback overhead. Use the step benchmark for kernel costs.
 
 For OpenCode 2.6.3 and 2.6.6, install [the Glimmer hook](../tools/opencode-glimmer/server.js)
 as a local plugin directory and put its path before any older read-trimming plugin
-in `plugins`. It applies only to the Quench provider and the model ID
-`Muse-Glimmer-1.5-30B-INT4`. Other Glimmer files, such as Quench4, are left alone.
+in `plugins`. It applies only to the Quench provider and the two model IDs it was
+tested with, `Muse-Glimmer-1.5-30B-INT4` and
+[`Muse-Glimmer-1.5-30B-Quench4`](experiments.md#documentation-previews-on-glimmer-quench4).
 It keeps one copy of identical marked build instructions. For unbounded reads of
 large READMEs and Markdown under docs, it sends a labeled preview and a heading index.
 The full result stays in OpenCode. Ask for an explicit offset or limit to read the

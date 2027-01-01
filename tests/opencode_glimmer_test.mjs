@@ -39,7 +39,11 @@ assert.match(read(ctx), /261: ## Later topic/)
 const after = structuredClone(ctx)
 hooks.generate(ctx)
 assert.deepEqual(ctx, after)
-for (const prop of [{id:"another"}, {providerID:"another"}]) {
+const quench4 = fixture()
+quench4.model.id = "Muse-Glimmer-1.5-30B-Quench4"
+hooks.context(quench4)
+assert.equal(read(quench4), read(ctx))
+for (const prop of [{id:"another"}, {id:"Muse-Glimmer-1.5-30B-oQ4e"}, {providerID:"another"}]) {
   const c = fixture()
   Object.assign(c.model, prop)
   const copy = structuredClone(c)
