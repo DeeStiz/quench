@@ -14,7 +14,7 @@ list rates by workload and build. The [trial files](#reading-the-trial-data)
 include runs excluded from timing. Use each report's baseline. These tests
 span several builds and do not constitute a rerun of every model on one revision.
 
-For development builds after 0.5.0, see the [separate trial record](performance-trials.md).
+For the December 31 prototypes, which are not in 0.5.0, see the [separate trial record](performance-trials.md).
 Its comparisons use the same Mac and baseline. They cover fixed input
 and output checks, with no new score for task completion.
 
@@ -1657,7 +1657,7 @@ Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
-| [Inference](../benchmarks/next-inference-2026-12-31.csv) and [answer digests](../benchmarks/next-answers-2026-12-31.csv) after 0.5.0 | Pair by workload, model, KV, expert budget and run. [Arm definitions](performance-trials.md#how-to-read-the-runs) vary by experiment. | A matching final row does not test all earlier score rows. |
+| [Inference](../benchmarks/next-inference-2026-12-31.csv) and [answer digests](../benchmarks/next-answers-2026-12-31.csv) for the December 31 prototypes | Pair by workload, model, KV, expert budget and run. [Arm definitions](performance-trials.md#how-to-read-the-runs) vary by experiment. | A matching final row does not test all earlier score rows. |
 | [Planning](../benchmarks/next-planning-2026-12-31.csv) and [expert slots](../benchmarks/next-slots-2026-12-31.csv) | Compare within one series and set of simulated limits. [Settings](performance-trials.md#planning-time) | A plan for an 8 GiB Mac supplies no timing on that Mac. |
 | [Encoding](../benchmarks/next-encoding-2026-12-31.csv) | Match each checkpoint and case. [Timing boundaries](performance-trials.md#tokenization) | The batch digest spans seven cases. RSS covers the whole process. |
 | [Repair runs on larger models](../benchmarks/repair-runs-2026-12-30.csv) | One row per run. [Three models](experiments.md#graded-repairs-on-larger-models) at 1,024 output tokens per request. `files_correct` counts correct final files whatever the closing reply. | The mlx-lm row is incomplete, and its tool parser removed the indentation the tasks need. Don't use it as a score. |
