@@ -482,8 +482,37 @@ code all four times, with 6,055 uncached prompt tokens in 1.14 s. Both pairs had
 thermal endpoints, normal pressure and no new swapouts. The final
 repeat took 42 ms to first visible output with the option on. This
 deliberately repetitive workload measures both changes together.
-The flag stays off by default because changing a prompt can change
-tool selection and responses.
+The flag was off by default because changing a prompt can change
+tool selection and responses. It is now on by default;
+`--no-stable-tool-context` restores the original prompt.
+
+**OpenCode sessions gained nothing.** On December 31, 2026 OpenCode 2.6.6
+worked on ten of Quench's own Python tools with Qwen4 35B A3B oQ4 and the
+r12 draft on a 48 GiB M5 Max. Each tool had one wrong operator or constant
+that made its test suite fail. OpenCode fixed it, then in a second message
+added three docstrings and reread the file. Without the option it ran on
+the live 0.5.0 server, with the option on this build. Sampling was on, so
+the sessions took different paths.
+
+| | Without | With |
+| --- | ---: | ---: |
+| Test suite passes after both messages | 8/10 | 8/10 |
+| First messages stopped at the 75 s limit | 3 | 2 |
+| Uncached tokens, rendering the same 420 recorded requests both ways | 722,508 | 722,508 |
+
+All four failed tools hit the time limit, and they were different tools
+in each arm. Ten sampled tasks can only rule out a large loss. The last
+row counts tokens that no earlier prompt shares, out of 14.5 million, in
+requests recorded without the option. The option changed every prompt,
+because it moves `execute` up from the end of the catalog, but shortened
+none. OpenCode sent its 12 tools in one fixed order. It did so with two
+MCP servers attached too, since it reaches them through `execute`.
+
+It read a file again in full 22 times. Five of those results were
+identical and at least 4 KB, each after an edit, a search or a shell
+command, which [end reuse](server-api.md#experimental-stable-tool-context).
+The saving above needs a client that reorders its tools or reads the same
+file twice in a row. Agents other than OpenCode were not tested.
 
 ### Reusing a paused prompt
 

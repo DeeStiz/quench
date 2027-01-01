@@ -85,7 +85,8 @@ static const help_line k_help[] = {
 
     {"Coding tools", NULL},
     {"--compact-opencode-tools", "Shorten OpenCode's tool descriptions"},
-    {"--stable-tool-context", "Sort named functions and shorten identical full file reads"},
+    {"--stable-tool-context", "Sort named functions and shorten identical full file reads (default)"},
+    {"--no-stable-tool-context", "Keep the checkpoint's original tool order and full reads"},
     {"--defer-opencode-background", "Run OpenCode's titles and checkpoints last"},
     {"--omlx-tool-descriptions", "Fill in missing tool descriptions as oMLX does"},
 
