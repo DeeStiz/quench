@@ -343,6 +343,7 @@ static int replaced(const char *option, const char *value, int count, char **own
 static int is_left_out(const char *option) {
   static const char *const names[] = {
       "--park-dir", "--park-disk-gib", "--glimmer-prefix-dir", "--glimmer-prefix-gib",
+      "--save-conversations",
       "--image-model", "--image-staged", "--image-lane-lib", "--tts-model", "--tts-voice",
       "--asr-model", "--voice-lane-lib", "--video-model", "--media-bin", "--embedding-model",
       "--embedding-lane-lib", "--decision-model", "--decision-device", "--record", "--port",

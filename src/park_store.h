@@ -45,10 +45,11 @@ qp_store *qp_store_open(const char *dir, uint64_t max_bytes, char *err,
                         size_t err_size);
 void qp_store_close(qp_store *s);
 
-// Store payload for (ns_hash, ids[0..id_count)). Replaces identical key,
-// atomically commits to disk, and evicts least-recently-used entries until
-// total bytes <= max_bytes. Returns 1 if stored, 0 if skipped (e.g. entry
-// exceeds max_bytes), -1 on I/O or overflow error.
+// Store payload for (ns_hash, ids[0..id_count)). An identical key only counts
+// as used. Otherwise it commits atomically to disk and evicts
+// least-recently-used entries until total bytes <= max_bytes. Returns 1 if
+// stored, 0 if skipped (the entry exceeds max_bytes, or the disk has less
+// than four times its size free), -1 on I/O or overflow error.
 int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                  uint32_t id_count, const void *payload, size_t payload_len,
                  char *err, size_t err_size);
@@ -57,10 +58,53 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
 // namespace, token IDs, and SHA-256 over the payload. Corrupt files are
 // unlinked and counted in stats.corruptions.
 // Returns 1 on hit (*out_len set; if payload_len > out_cap returns 0 with
-// *out_len set to required bytes), 0 on miss, -1 on I/O error.
+// *out_len set to required bytes), 0 on miss, -1 on a wrong argument or too
+// little memory.
 int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                  uint32_t id_count, void *out_buf, size_t out_cap,
                  size_t *out_len);
+
+// A payload in pieces, such as the memory of several device buffers, so that
+// it needs no second copy in host memory.
+typedef struct {
+  void *data; // a put only reads it
+  size_t bytes;
+} qp_span;
+
+// As qp_store_put and qp_store_get. tag is a number of the caller's that
+// qp_store_next returns without reading the payload. A get fills the spans
+// before it can check them: unless it returns 1, their content is undefined.
+int qp_store_put_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                       uint32_t id_count, uint32_t tag, const qp_span *spans,
+                       size_t span_count, char *err, size_t err_size);
+int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                       uint32_t id_count, const qp_span *spans, size_t span_count);
+
+// The IDs belong to the store and last until their entry is dropped. used is when
+// the entry was stored or last used, on the clock of qp_store_clock.
+typedef struct {
+  const uint32_t *ids;
+  uint32_t id_count, tag;
+  uint64_t used;
+} qp_record;
+
+// A count of uses: whatever is stored or used from now on gets a higher one.
+uint64_t qp_store_clock(const qp_store *s);
+
+// Walks the entries of ns_hash from *at = 0. Returns 0 after the last one.
+int qp_store_next(const qp_store *s, const uint8_t ns_hash[32], uint32_t *at,
+                  qp_record *out);
+// Keeps one entry from being dropped, by a put or otherwise, until the next
+// call, which counts as a use of it. A put that would need its space is
+// skipped. NULL IDs hold nothing.
+void qp_store_hold(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                   uint32_t id_count);
+// Makes an entry the first to go when a put needs room.
+void qp_store_expire(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                     uint32_t id_count);
+// Deletes an entry. Returns 1 if it was there and not held.
+int qp_store_drop(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                  uint32_t id_count);
 
 // Find the longest stored entry in ns_hash whose token IDs are a prefix of
 // ids[0..count). Writes the matched prefix length into *out_len (0 if none).

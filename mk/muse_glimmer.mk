@@ -30,6 +30,15 @@ build/muse_glimmer_park_test: $(OBJ)/tests/muse_glimmer_park_test.o $(OBJ)/src/m
 	$(CC) $(LDFLAGS) $^ -o $@
 portable-test: muse-glimmer-park-test
 
+# Conversations saved to disk (--save-conversations), with synthetic caches.
+.PHONY: muse-glimmer-chats-test
+muse-glimmer-chats-test: build/muse_glimmer_chats_test
+	$<
+build/muse_glimmer_chats_test: $(OBJ)/tests/muse_glimmer_chats_test.o \
+    $(OBJ)/src/muse_glimmer_park.o $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o
+	$(CC) $(LDFLAGS) $^ -o $@
+portable-test: muse-glimmer-chats-test
+
 .PHONY: muse-glimmer-prefix-test
 muse-glimmer-prefix-test: build/muse_glimmer_prefix_test
 	$<

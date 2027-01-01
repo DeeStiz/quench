@@ -61,6 +61,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with Qwen4, Inkling-2, Nemotron-H, Qwen3.5, Gemma 4, NemoChonk and Muse Glimmer. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--qwen4-park-tokens N` | off | Save Qwen4 prompt checkpoints in steps of 8,192 tokens up to N. Use a multiple of 8,192 up to 1,048,576 with `--park-dir` and `--park-disk-gib` |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
+| `--save-conversations` | off | Save [whole Glimmer conversations](#save-whole-glimmer-conversations) in the same place. **Prompts, replies and tool results are stored unencrypted, so make sure the disk is encrypted** |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
 | `--reasoning-budget auto\|coding\|N\|unlimited` | native | Use [model-specific defaults](commands.md#reasoning-defaults) for short answers or coding, a numeric target or native settings. A number requires a Qwen4 primary and applies only to Qwen4 models. Cannot be combined with `--adaptive-reasoning` or `--step-reasoning`. |
 | `--adaptive-reasoning`, `--step-reasoning` | off | Use the Qwen4 [request classifier](server-api.md#experimental-qwen4-reasoning-budgets) for routine first turns (`auto`) or include tool steps and a file lookup reminder (`steps`). Other models ignore these flags. |
@@ -260,7 +261,7 @@ plutil -lint ~/Library/LaunchAgents/local.quench.server.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.quench.server.plist
 ```
 
-The log is `~/Library/Logs/quench-server.log`. Killing the PID only restarts the server. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
+The log is `~/Library/Logs/quench-server.log`. Killing the PID only restarts the server. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations unless [Glimmer's are saved](#save-whole-glimmer-conversations)):
 
 - Stop and unload: `launchctl bootout gui/$(id -u)/<label>`
 - Load and start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
@@ -382,12 +383,34 @@ The files hold your prompts unencrypted, including any source code in them. Use 
 
 Families without `QD_CAP_PARK_DISK` (LFM3, Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4, Qwen4-Exp and Dory2.0) run without this cache. If none of the registered models supports it, the server refuses these options.
 
+### Save whole Glimmer conversations
+
+Glimmer forgets a conversation when others push it out of memory, when the server switches to another model and when the server stops. The next message then has to read all of it again, which took 131 s for 80,000 tokens on a 48 GiB M5 Max. `--save-conversations` writes it to disk instead and reads it back when a prompt continues it, which took 1.0 s. **Nothing is saved unless you add the option:**
+
+```sh
+build/quench-server "$GLIMMER" --early-prefix-mark --park-gib 4 \
+  --park-dir "$HOME/.quench/conversations" --park-disk-gib 8 --save-conversations
+```
+
+**The files aren't encrypted.** They hold all that the model read and wrote: your prompts, its replies, tool results and any source code in them. Other accounts on the Mac can't open them without administrator rights, but whoever gets hold of the disk can, unless the disk itself is encrypted. That is yours to check before you turn this on. In System Settings, open Privacy & Security > FileVault, or run `fdesetup status`. An external disk needs its own encryption. The server prints this warning each time it starts with the option.
+
+- **When one is saved.** When it would be dropped for want of room (`--park`, `--park-gib`) or under [memory pressure](#memory-pressure), before the server switches models or changes the context, and when the server is stopped. A crash, `kill -9` or a power cut saves nothing. Conversations under 2,048 tokens aren't saved.
+- **Stopping the server.** On SIGTERM, SIGINT or SIGHUP the running request ends at its next token or prompt chunk, as if its client had left. Then the conversations are saved, the one in use first. Closing the server's terminal window does the same. A second SIGTERM or SIGINT (Ctrl-C) stops the server at once. launchd kills a service that takes longer than its exit timeout, often five seconds. Give a [LaunchAgent](#running-as-a-macos-launchagent) more time with `<key>ExitTimeOut</key><integer>30</integer>` in its plist.
+- **What finds it again.** The same model files, draft, shader library, `--chunk` and `--prefill`. After an update of Quench or macOS each conversation is read from the start once. Another `--capacity` still finds those that fit in it. The log line of the request says `disk prefix`.
+- **When it doesn't help.** Glimmer can go back only about 2,048 tokens, in memory as from disk. A prompt that changes something earlier is read from the start or from a [checkpoint](muse-glimmer.md#restart-checkpoints). This happens when a client summarizes or edits old messages, or leaves out the reasoning of a long reply.
+- **Time and space.** 80,000 tokens take 1.2 GiB. Saving them took 0.5 s, which adds to the time of a model switch, and reading them back took 0.6 s. Each save writes the whole conversation and replaces the file of the state that it continues. Once `--park-disk-gib` is full, the least recently used file goes. A conversation isn't saved if the disk has less than four times its size free.
+- **Deleting them.** Stop the server and delete the folder. Without the option the server neither saves nor reads conversations, but the files stay. So do files from before an update, until their space is needed. Time Machine copies the folder too, unless you exclude it with `tmutil addexclusion DIR`.
+- **Checks.** `make muse-glimmer-chats-test` covers when a conversation is saved, replaced and restored, and `make save-conversations-http-test` the option, its warning and how the server stops, both without a model. `tests/save_conversations_gpu.py MODEL --dflash DRAFT` compares replies with an engine that keeps everything in memory, and stops and restarts a server between two messages, in an exclusive GPU window ([results](experiments.md#glimmer-conversations-on-disk)).
+
+Only Muse Glimmer saves its conversations. Other models on the same server keep theirs in memory, and a server without a Glimmer refuses the option.
+
 ## Memory pressure
 
 On macOS the server watches the system's memory-pressure level (`src/server_memory.c`) and frees host-parked conversations (`--park-gib`) for every chat family (`QD_CAP_PARK`).
 
 - **Warning.** Drops the least recently used parked conversations until at most half of their bytes remain, and always at least one. Qwen4 counts each shared page only once when it reports the bytes freed.
 - **Critical.** Drops every parked conversation. Glimmer also stops taking new snapshots until its own pressure check at the start of a request finds the level normal again ([details](muse-glimmer.md#conversation-reuse)).
+- **Saved conversations.** With [`--save-conversations`](#save-whole-glimmer-conversations), Glimmer writes a conversation to disk before dropping it, without making a second copy in memory.
 - **What stays.** The live conversation in device memory, its prompt snapshots and save points, and any request in flight. The next request on a dropped conversation prefills it again, starting from any matching snapshot that is still resident. Generated IDs are the same as for any other cold prefill with the same chunk boundaries.
 - **When it runs.** Never during a request. An event that arrives while the generation lane is idle sheds at once. Otherwise the request that holds the lane sheds after its engine work ends and before it gives the lane back. If several events arrive in the meantime, the most severe one is applied. Each shed is logged, for example `memory pressure warning: shed 3 parked conversations (812.0 MiB)`.
 - **Simulating an event.** `kill -USR2 PID` simulates a warning and `kill -USR1 PID` a critical event. `sudo memory_pressure -S -l warn` (or `critical`) raises the real system level.

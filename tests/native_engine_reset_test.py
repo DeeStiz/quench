@@ -46,6 +46,7 @@ class Options(ct.Structure):
                 ("no_dspark", ct.c_int), ("dflash_max_rows", u32),
                 ("mtp_optional", ct.c_int),
                 ("prefix_dir", ct.c_char_p), ("prefix_bytes", ct.c_uint64),  # glimmer_prefix_* aliases
+                ("save_chats", ct.c_int),
                 ("expert_bytes", ct.c_uint64),
                 ("ext_arch", u32), ("arch_ext", ct.c_void_p)]  # qd_engine_options, in order
 

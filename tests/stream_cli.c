@@ -236,6 +236,7 @@ int main(void) {
           .prefix_bytes = json_is_integer(json_object_get(open, "prefix_bytes"))
                               ? (uint64_t)json_integer_value(json_object_get(open, "prefix_bytes"))
                               : (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
+          .save_chats = json_is_true(json_object_get(open, "save_chats")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv_mode, .prefill = prefill,

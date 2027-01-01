@@ -15,10 +15,10 @@
 //
 // An engine with more context than QUENCH_STUB_MAX_CAPACITY, when set, does not open.
 //
-// Three more settings stand in for a slow or warm engine: QUENCH_STUB_OPEN_MS
-// is how long opening takes, QUENCH_STUB_PREFILL_MS how long each of the 100
-// chunks of a prompt takes, and QUENCH_STUB_REUSED how many IDs of it count as
-// cached.
+// More settings stand in for a slow or warm engine: QUENCH_STUB_OPEN_MS and
+// QUENCH_STUB_CLOSE_MS are how long opening and closing take,
+// QUENCH_STUB_PREFILL_MS how long each of the 100 chunks of a prompt takes, and
+// QUENCH_STUB_REUSED how many IDs of it count as cached.
 #include "server_stub_engine.h"
 
 #include "../src/engine.h"
@@ -126,6 +126,8 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   fprintf(stderr, "stub: open %s park_bytes=%llu\n", directory,
           (unsigned long long)options->park_bytes);
   (void)metallib;
+  if (options->save_chats)
+    fprintf(stderr, "stub: conversations go to %s\n", options->prefix_dir);
   long open_ms = env_number("QUENCH_STUB_OPEN_MS");
   if (open_ms)
     fprintf(stderr, "stub: opening\n");
@@ -267,4 +269,12 @@ uint32_t qd_engine_shed_parked(qd_engine *e, int level, uint64_t *freed) {
     *freed = e ? 3u << 20 : 0;
   return e ? 2 : 0;
 }
-void qd_engine_close(qd_engine *e) { free(e); }
+void qd_engine_close(qd_engine *e) {
+  if (!e)
+    return;
+  fprintf(stderr, "stub: closing %s\n",
+          atomic_load(&g_streaming) ? "during a request" : "between requests");
+  rest_ms(env_number("QUENCH_STUB_CLOSE_MS"));
+  fprintf(stderr, "stub: closed\n");
+  free(e);
+}

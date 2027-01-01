@@ -108,6 +108,7 @@ typedef struct {
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark, bulk_copy, defer_opencode;
   int preempt;
   double preempt_slice_s, preempt_max_gib;
+  int save_chats; // --save-conversations
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;

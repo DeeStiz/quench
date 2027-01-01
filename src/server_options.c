@@ -38,6 +38,7 @@ int parse_options(int argc, char **argv, const char *metallib, config *cfg, star
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--early-prefix-mark")) { cfg->early_mark = 1; continue; }
+    if (!strcmp(a, "--save-conversations")) { cfg->save_chats = 1; continue; }
     if (!strcmp(a, "--bulk-copy")) { cfg->bulk_copy = 1; continue; }
     if (!strcmp(a, "--preempt")) { cfg->preempt = 1; continue; }
     if (!strcmp(a, "--no-preempt")) { cfg->preempt = 0; continue; }

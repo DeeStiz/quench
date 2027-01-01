@@ -7,6 +7,7 @@
 #include "server_connections.h"
 
 #include <jansson.h>
+#include <stdatomic.h>
 #include <stddef.h>
 
 enum {
@@ -65,6 +66,9 @@ typedef struct {
 
 int send_all(connection *c, const char *data, size_t len);
 int gone(connection *c);
+// Set while the server stops (--save-conversations): every client then counts
+// as gone, so a running request ends at its next token or chunk.
+extern atomic_int server_stopping;
 // Whether the client left, for a request that has written nothing yet. An end
 // of input is either a client that closed only its write side and still reads
 // (RFC 9112 section 9.6) or one that left; they look the same until the server

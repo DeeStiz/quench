@@ -55,6 +55,31 @@ static void change_file(const char *path, const char *model, const char *library
   assert(!unlink(path));
 }
 
+// A saved conversation must not meet an engine that would have read it otherwise.
+static void chat_keys(const char *model, const char *library) {
+  const struct {
+    const char *assistant;
+    int int8_prefill;
+    uint32_t slots, chunk;
+  } engine[] = {{NULL, 0, RING, 256}, {model, 0, RING, 256}, {NULL, 1, RING, 256},
+                {NULL, 0, RING + 1, 256}, {NULL, 0, RING, 128}};
+  enum { KEYS = sizeof engine / sizeof *engine };
+  uint8_t key[KEYS + 1][32], again[32];
+  // Nor may it meet a prompt prefix, even when the numbers are the same.
+  assert(!mg15_prefix_key(model, NULL, library, 0, RING, 256, key[KEYS]));
+  for (unsigned i = 0; i < KEYS; i++)
+    assert(!mg15_chat_key(model, engine[i].assistant, library, engine[i].int8_prefill,
+                          engine[i].slots, engine[i].chunk, key[i]));
+  for (unsigned i = 0; i <= KEYS; i++)
+    for (unsigned j = 0; j < i; j++)
+      assert(memcmp(key[i], key[j], 32));
+  assert(!mg15_chat_key(model, NULL, library, 0, RING, 256, again));
+  assert(!memcmp(again, key[0], 32));
+  append(library); // another build
+  assert(!mg15_chat_key(model, NULL, library, 0, RING, 256, again));
+  assert(memcmp(again, key[0], 32));
+}
+
 int main(void) {
   char dir[] = "build/glimmer-cache-XXXXXX";
   assert(mkdtemp(dir));
@@ -96,6 +121,7 @@ int main(void) {
   append(library);
   assert(!mg15_prefix_key(model, NULL, library, 0, CAP, 256, tmp));
   assert(memcmp(tmp, d.key, 32));
+  chat_keys(model, library);
   snprintf(file, sizeof file, "%s/config.json", model);
   assert(!unlink(file) && !rmdir(model) && !unlink(library));
 

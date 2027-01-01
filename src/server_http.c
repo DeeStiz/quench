@@ -71,10 +71,14 @@ int send_all(connection *c, const char *data, size_t len) {
   return c->broken ? -1 : 0;
 }
 
+atomic_int server_stopping;
+
 // A client may finish writing and still be reading the response (RFC 9112
 // section 9.6). On Darwin even a write-half close reports POLLHUP. Check
 // for resets between blocks and let send_all detect failed writes.
 int gone(connection *c) {
+  if (atomic_load(&server_stopping))
+    c->broken = 1;
   if (c->broken)
     return 1;
   int error = 0;

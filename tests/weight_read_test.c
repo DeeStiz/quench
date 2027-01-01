@@ -2,6 +2,7 @@
 // cache. A plain read of the same file is the control: it has to show up there.
 #include "../src/mapped_read.h"
 #include "../src/weight_read.h"
+#include "file_cache.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -18,18 +19,6 @@ static const uint64_t SIZE = 40ull * MIB + 12345;
 static uint8_t byte_at(uint64_t i) { return (uint8_t)((i * 2654435761u) >> 13 ^ i >> 20); }
 
 #ifdef __APPLE__
-static uint64_t cached(int fd, uint64_t size) {
-  size_t page = (size_t)getpagesize(), n = (size_t)((size + page - 1) / page), held = 0;
-  void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
-  char *in = malloc(n);
-  assert(map != MAP_FAILED && in && !mincore(map, (size_t)size, in));
-  for (size_t i = 0; i < n; ++i)
-    held += in[i] & 1;
-  munmap(map, (size_t)size);
-  free(in);
-  return (uint64_t)held * page;
-}
-
 // A hint can be unavailable, rejected, or ignored. In all three cases the
 // mapping and descriptor must still work, including for unaligned tensors.
 static void mapped(int fd) {

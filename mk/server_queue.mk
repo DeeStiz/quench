@@ -42,6 +42,11 @@ endif
 server-queue-http-test: build/quench-server-stub
 	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub
 
+# --save-conversations: off by default, its warning, and how the server stops.
+.PHONY: save-conversations-http-test
+save-conversations-http-test: build/quench-server-stub
+	$(PYTHON) tests/save_conversations_http_test.py build/quench-server-stub
+
 # Explicit reasoning limits with a scripted stream and no model.
 .PHONY: reasoning-budget-http-test
 reasoning-budget-http-test: build/quench-server-stub

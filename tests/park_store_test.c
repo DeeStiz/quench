@@ -1,5 +1,6 @@
 // Pure-C23 tests for src/park_store.c (no model, no GPU).
 #include "../src/park_store.h"
+#include "file_cache.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -236,6 +237,158 @@ static void test_recency_after_restart(void) {
   }
 }
 
+static int open_only_record(const char *dir) {
+  DIR *d = opendir(dir);
+  assert(d);
+  struct dirent *ent;
+  int fd = -1;
+  while ((ent = readdir(d)) != NULL)
+    if (strlen(ent->d_name) == 68) {
+      assert(fd < 0);
+      fd = openat(dirfd(d), ent->d_name, O_RDWR);
+    }
+  closedir(d);
+  assert(fd >= 0);
+  return fd;
+}
+
+// Set the only record's tag to 0, as earlier versions wrote it.
+static void clear_tag(const char *dir) {
+  int fd = open_only_record(dir);
+  const uint8_t none[4] = {0};
+  uint8_t tag[4];
+  assert(pread(fd, tag, 4, 44) == 4 && tag[0] == 77);
+  assert(pwrite(fd, none, 4, 44) == 4 && !close(fd));
+}
+
+// Payloads in pieces, tags, the walk over a namespace, holding and dropping.
+static void test_records(void) {
+  char dir[] = "/tmp/quench_park_store_XXXXXX", err[256] = "";
+  assert(mkdtemp(dir));
+  uint8_t ns[32], other[32];
+  qp_namespace_hash("muse_glimmer_chat", "digest-a", "bf16", 1, ns);
+  qp_namespace_hash("muse_glimmer_chat", "digest-b", "bf16", 1, other);
+  const uint32_t a[] = {1, 2, 3}, b[] = {1, 2, 3, 4}, c[] = {9};
+  static char x[300], y[500], out[1000];
+  for (size_t i = 0; i < sizeof y; ++i)
+    y[i] = (char)(7 * i), x[i % sizeof x] = (char)i;
+  enum { SIZE = QPK_HEADER_BYTES + 3 * 4 + 800 };
+  qp_store *s = qp_store_open(dir, 2 * SIZE + 100, err, sizeof err);
+  assert(s);
+
+  // Written in pieces, read whole. Read in other pieces.
+  qp_span put[] = {{x, sizeof x}, {NULL, 0}, {y, sizeof y}};
+  size_t n;
+  assert(qp_store_put_spans(s, ns, a, 3, 77, put, 3, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1 && n == 800);
+  assert(!memcmp(out, x, sizeof x) && !memcmp(out + sizeof x, y, sizeof y));
+  memset(out, 0, sizeof out);
+  qp_span get[] = {{out, 1}, {out + 1, 699}, {out + 700, 100}};
+  assert(qp_store_get_spans(s, ns, a, 3, get, 3) == 1);
+  assert(!memcmp(out, x, sizeof x) && !memcmp(out + sizeof x, y, sizeof y));
+  // Pieces of another total size: refused, and the record stays.
+  assert(qp_store_get_spans(s, ns, a, 3, get, 2) == 0);
+  assert(qp_store_get_spans(s, ns, a, 3, get, 3) == 1);
+  assert(qp_store_put_spans(s, ns, b, 4, 0, (qp_span[]){{NULL, 5}}, 1, err, sizeof err) == -1);
+
+  // The walk sees one namespace, with the tags, also after a restart.
+  assert(qp_store_put_spans(s, other, c, 1, 5, put, 3, err, sizeof err) == 1);
+  for (int restart = 0; restart < 2; ++restart) {
+    qp_record r;
+    uint32_t at = 0;
+    assert(qp_store_next(s, ns, &at, &r) && r.tag == 77);
+    assert(r.id_count == 3 && !memcmp(r.ids, a, sizeof a));
+    assert(!qp_store_next(s, ns, &at, &r));
+    at = 0;
+    assert(qp_store_next(s, other, &at, &r) && r.tag == 5 && r.id_count == 1 && r.ids[0] == 9);
+    assert(!qp_store_next(s, other, &at, &r));
+    qp_store_close(s);
+    assert((s = qp_store_open(dir, 2 * SIZE + 100, err, sizeof err)));
+  }
+  assert(!qp_store_next(NULL, ns, &(uint32_t){0}, &(qp_record){0}));
+
+  // a is the older one. Held, it stays, and b takes the other's place.
+  qp_stats st;
+  qp_store_hold(s, ns, a, 3);
+  assert(!qp_store_drop(s, ns, a, 3));
+  assert(qp_store_put(s, ns, b, 4, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, other, c, 1, out, sizeof out, &n) == 0);
+  // What fits only in its place is skipped, and drops nothing else.
+  static char big[1000];
+  assert(qp_store_put(s, ns, c, 1, big, sizeof big, err, sizeof err) == 0);
+  qp_store_stats(s, &st);
+  assert(st.entries == 2);
+  // Letting go counts as a use: now b is the older one.
+  qp_store_hold(s, NULL, NULL, 0);
+  assert(qp_store_put(s, other, c, 1, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, b, 4, out, sizeof out, &n) == 0);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1);
+  // Every use counts up. An expired entry goes first, however recent its use.
+  qp_record first, second;
+  uint32_t place = 0;
+  uint64_t clock = qp_store_clock(s);
+  assert(qp_store_next(s, ns, &place, &first) && first.id_count == 3 && first.used == clock);
+  assert(qp_store_put(s, ns, b, 4, out, 800, err, sizeof err) == 1); // takes the place of c
+  assert(qp_store_next(s, ns, &place, &second) && second.id_count == 4 && second.used > clock);
+  qp_store_expire(s, ns, b, 4);
+  assert(qp_store_put(s, other, c, 1, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, b, 4, out, sizeof out, &n) == 0);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1);
+  // Holding what isn't there holds nothing.
+  qp_store_hold(s, ns, b, 4);
+  assert(qp_store_drop(s, ns, a, 3) && !qp_store_drop(s, ns, a, 3));
+  assert(qp_store_drop(s, other, c, 1));
+  qp_store_stats(s, &st);
+  assert(!st.entries && !st.bytes);
+
+  // Files of earlier versions have no tag.
+  assert(qp_store_put_spans(s, ns, a, 3, 77, put, 3, err, sizeof err) == 1);
+  qp_store_close(s);
+  clear_tag(dir);
+  assert((s = qp_store_open(dir, 2 * SIZE, err, sizeof err)));
+  qp_record r;
+  assert(qp_store_next(s, ns, &(uint32_t){0}, &r) && !r.tag && r.id_count == 3);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1 && n == 800);
+  qp_store_close(s);
+  rm_tree(dir);
+}
+
+// Longer than the 8 MiB that are read at once. On macOS nothing of it may stay in
+// the file cache, or a long conversation takes its memory twice.
+static void test_large_record(void) {
+  char dir[] = "/tmp/quench_park_store_XXXXXX", err[256] = "";
+  assert(mkdtemp(dir));
+  uint8_t ns[32];
+  qp_namespace_hash("muse_glimmer_chat", "digest-a", "bf16", 1, ns);
+  const uint32_t ids[] = {1, 2, 3};
+  enum { WINDOW = 8 << 20, SIZE = 20 * (1 << 20) + 12345, FIRST = WINDOW - QPK_HEADER_BYTES - 3 * 4 };
+  char *in = malloc(SIZE), *out = calloc(1, SIZE);
+  assert(in && out);
+  for (size_t i = 0; i < SIZE; ++i)
+    in[i] = (char)((i * 2654435761u) >> 13 ^ i >> 20);
+  qp_store *s = qp_store_open(dir, SIZE + 4096, err, sizeof err);
+  assert(s && qp_store_put_spans(s, ns, ids, 3, 0, &(qp_span){in, SIZE}, 1, err, sizeof err) == 1);
+  // One piece ends with the first 8 MiB, the next one byte past the second.
+  qp_span get[] = {{out, FIRST}, {out + FIRST, WINDOW + 1},
+                   {out + FIRST + WINDOW + 1, SIZE - FIRST - WINDOW - 1}};
+  assert(qp_store_get_spans(s, ns, ids, 3, get, 3) == 1 && !memcmp(in, out, SIZE));
+  int fd = open_only_record(dir);
+  const off_t file = QPK_HEADER_BYTES + 3 * 4 + SIZE;
+#ifdef __APPLE__
+  assert(!cached(fd, (uint64_t)file));
+#endif
+  // Cut short behind the store's back.
+  assert(!ftruncate(fd, file - 5) && !close(fd));
+  assert(qp_store_get_spans(s, ns, ids, 3, get, 3) == 0);
+  qp_stats st;
+  qp_store_stats(s, &st);
+  assert(st.corruptions == 1 && !st.entries);
+  qp_store_close(s);
+  rm_tree(dir);
+  free(in);
+  free(out);
+}
+
 static void test_private_and_namespace(void) {
   char root[256], mdir[256], lib[256], err[256];
   snprintf(root, sizeof root, "/tmp/quench_ppriv_%ld", (long)getpid());
@@ -287,6 +440,8 @@ int main(void) {
   test_sha256();
   test_store_lifecycle();
   test_recency_after_restart();
+  test_records();
+  test_large_record();
   test_private_and_namespace();
   puts("park_store_test: ok");
   return 0;

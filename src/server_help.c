@@ -59,6 +59,7 @@ static const help_line k_help[] = {
     {"--qwen4-park-tokens N", "Save Qwen4 to disk in 8192-token steps up to N"},
     {"--glimmer-prefix-dir DIR", "The same for Muse Glimmer only"},
     {"--glimmer-prefix-gib GIB", "Disk space for --glimmer-prefix-dir"},
+    {"--save-conversations", "Save whole Glimmer conversations there too, unencrypted"},
     {"--early-prefix-mark", "Save a reusable point early in each prompt"},
     {"--no-reuse", "Process every prompt from the start"},
     {"--cache-tokenizers", "Keep each model's tokenizer loaded"},

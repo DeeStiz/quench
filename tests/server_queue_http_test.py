@@ -67,6 +67,7 @@ class Server:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
+        self.records = False
         self.log_path = Path(log_dir or model.parent, f"server-{self.port}.log")
         self.log_file = self.log_path.open("w")
         if token_ms is not None:
@@ -83,6 +84,7 @@ class Server:
                 self.__exit__()
                 raise SystemExit("the server did not start:\n" + self.log())
             time.sleep(0.02)
+        self.records = "--record" in flags and "--api-key" not in flags
 
     def log(self):
         return self.log_path.read_text(errors="replace")
@@ -90,7 +92,10 @@ class Server:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, kind=None, *_):
+        # A reply leaves before its turn is recorded.
+        if not kind and self.records and self.proc.poll() is None:
+            self.until("the last turn's record", lambda q: not q["running"])
         self.proc.terminate()
         try:
             self.proc.wait(timeout=10)

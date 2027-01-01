@@ -89,6 +89,8 @@ A tensor that the GPU can't read in place is copied into a buffer of its own. A 
 
 So every loader copies weights through [`src/weight_read.c`](../src/weight_read.c). It reads whole pages past the cache with `F_NOCACHE`, four windows of 8 MiB at once, and copies the tensors out. The flag alone isn't enough: with reads that don't start and end on a page, most of the file still ends up cached. Weights read in place are mapped, and the file cache holds their only copy, so they don't go through it.
 
+[Prompts and conversations kept on disk](server.md#keep-the-prompt-cache-across-restarts) follow the same rule. [`src/park_store.c`](../src/park_store.c) reads them through one window of 8 MiB.
+
 The cache also gets in the way when models are switched. After a model that is read in place closes, its pages stay cached. If the next one copies its weights, macOS used to compress those new buffers while they were being filled, and keep the old pages. So the binders allocate the buffers of a file, pin them with `stage_pin_buffers`, and only then read. macOS can't compress pinned memory, so it drops the old model's pages.
 
 For a [mapped span](#spans-hold-only-tensors-read-in-place) of at least
@@ -100,10 +102,11 @@ The hint never crosses a span boundary. The file layout, copy path and
 final residency check are the same with or without the hint. Older
 SDKs and failed hints use ordinary demand paging.
 
-Four tests keep it that way:
+Five tests keep it that way:
 
 - `make file-cache-lint-test` lists every call in `src/` that reads or maps a file, with its reason. A new one fails until it uses the reader or is listed. A loader that reads many tensors must pin them first.
 - `make weight-read-test` reads a file and asks macOS which of its pages are cached. None may be. It runs on the Mac before each `make portable-test`.
+- `make park-store-test` asks the same about a saved prompt, at the same time.
 - `tests/file_cache_gpu_test.py` loads real models and fails if more is cached than the weights they read in place.
 - `tests/file_cache_server_test.py` switches a running server from Qwen4 to other models, and fails if macOS compresses their weights.
 
