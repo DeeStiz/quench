@@ -3,8 +3,10 @@
 #include "../src/muse_glimmer.c"
 
 #include <assert.h>
+#include <dirent.h>
+#include <unistd.h>
 
-enum { VOCAB = 64, CAP = 1024, CHUNK = 128, IO = 1, LOGITS, TOKEN, BULK_X, BUFFERS, SCRATCH };
+enum { VOCAB = 64, CAP = 4096, CHUNK = 128, IO = 1, LOGITS, TOKEN, BULK_X, BUFFERS, SCRATCH };
 
 static uint32_t io_ids[CHUNK], next_ids[MGDF_MAX_VERIFY];
 static uint16_t logits[VOCAB * MGDF_MAX_VERIFY];
@@ -93,6 +95,12 @@ int stage_trim(unsigned first, size_t bytes) {
 int stage_transfer(unsigned h, void *host, size_t bytes, int to_buffer) {
   (void)h, (void)host, (void)bytes, (void)to_buffer;
   return -1;
+}
+void *stage_span(unsigned h, size_t offset, size_t *bytes) {
+  static uint8_t cache[CAP * 512];
+  (void)h;
+  *bytes = sizeof cache - offset;
+  return cache + offset;
 }
 const void *stage_mapped_data(unsigned h) { return stage_data(h); }
 double stage_gpu_seconds(void) { return 0.0; }
@@ -278,11 +286,68 @@ static void check_growing(void) {
   ops->close((qd_adapter *)e);
 }
 
+static uint32_t saved_files(const char *path, int clear) {
+  DIR *d = opendir(path);
+  uint32_t n = 0;
+  for (struct dirent *e; d && (e = readdir(d));)
+    if (strstr(e->d_name, ".qpk")) {
+      ++n;
+      assert(!clear || !unlinkat(dirfd(d), e->d_name, 0));
+    }
+  if (d)
+    closedir(d);
+  return n;
+}
+
+static int client_leaves(void *ctx, uint32_t done, uint32_t total) {
+  (void)done, (void)total;
+  return *(const int *)ctx;
+}
+
+// A client that leaves while its prompt is read costs the conversation that the
+// prompt continues, unless conversations are saved. Then it goes on from where
+// the reading stopped, and is saved when the engine closes.
+static void check_saving(void) {
+  char dir[] = "build/glimmer-requests-XXXXXX", root[4096], path[4200], error[256];
+  assert(mkdtemp(dir) && realpath(dir, root));
+  snprintf(path, sizeof path, "%s/glimmer-v1", root);
+  static uint32_t ids[3000];
+  for (uint32_t i = 0; i < 3000; ++i)
+    ids[i] = i * 7u % VOCAB;
+  for (int step = 0; step < 4; ++step) { // off, on, the next start, a failed engine
+    mg15_engine *e = engine(0);
+    e->park = mg15_park_open(&e->g, stage_transfer, 2, 1u << 30);
+    assert(e->park && !mg15_prefix_open(&e->disk, root, 1u << 28, error, sizeof error));
+    if (step)
+      mg15_park_save_chats(e->park, &e->disk, stage_span);
+    qd_engine_result r;
+    assert(!stream(e, ids, 2500, 1, NULL, &r));
+    assert(r.reused == (step == 2 ? 2499 : 0));
+    assert(r.reuse_source == (step == 2 ? QD_REUSE_PREFIX_DISK : QD_REUSE_NONE));
+    int leaves = 1;
+    qd_engine_request q = {.ids = ids, .count = 3000, .max_tokens = 1, .reuse = 1,
+                           .prefill_progress = client_leaves, .context = &leaves};
+    memset(&r, 0, sizeof r);
+    assert(!ops->stream((qd_adapter *)e, &q, &r) && !r.generated);
+    assert(e->state.valid == (step ? r.reused + CHUNK : 0) && !e->state.saved_count);
+    leaves = 0;
+    memset(&r, 0, sizeof r);
+    assert(!ops->stream((qd_adapter *)e, &q, &r) && r.generated == 1);
+    assert(r.reused == (step ? 2500 + CHUNK : 0));
+    assert(r.reuse_source == (step ? QD_REUSE_LIVE : QD_REUSE_NONE));
+    e->failed = step == 3;
+    ops->close((qd_adapter *)e);
+    assert(saved_files(path, step != 1) == (step == 1 || step == 2));
+  }
+  assert(!rmdir(path) && !rmdir(root));
+}
+
 int main(void) {
   check(0); // packed INT4
   check(1); // MLX affine
   check_bulk_copy();
   check_growing();
+  check_saving();
   puts("Glimmer requests: token IDs outside the vocabulary never reach the GPU");
   return 0;
 }

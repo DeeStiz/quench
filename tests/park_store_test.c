@@ -236,6 +236,107 @@ static void test_recency_after_restart(void) {
   }
 }
 
+// Set the only record's tag to 0, as earlier versions wrote it.
+static void clear_tag(const char *dir) {
+  DIR *d = opendir(dir);
+  assert(d);
+  struct dirent *ent;
+  int found = 0;
+  while ((ent = readdir(d)) != NULL) {
+    if (strlen(ent->d_name) != 68)
+      continue;
+    int fd = openat(dirfd(d), ent->d_name, O_RDWR);
+    const uint8_t none[4] = {0};
+    uint8_t tag[4];
+    assert(fd >= 0 && pread(fd, tag, 4, 44) == 4 && tag[0] == 77);
+    assert(pwrite(fd, none, 4, 44) == 4 && !close(fd));
+    ++found;
+  }
+  closedir(d);
+  assert(found == 1);
+}
+
+// Payloads in pieces, tags, the walk over a namespace, holding and dropping.
+static void test_records(void) {
+  char dir[] = "/tmp/quench_park_store_XXXXXX", err[256] = "";
+  assert(mkdtemp(dir));
+  uint8_t ns[32], other[32];
+  qp_namespace_hash("muse_glimmer_chat", "digest-a", "bf16", 1, ns);
+  qp_namespace_hash("muse_glimmer_chat", "digest-b", "bf16", 1, other);
+  const uint32_t a[] = {1, 2, 3}, b[] = {1, 2, 3, 4}, c[] = {9};
+  static char x[300], y[500], out[1000];
+  for (size_t i = 0; i < sizeof y; ++i)
+    y[i] = (char)(7 * i), x[i % sizeof x] = (char)i;
+  enum { SIZE = QPK_HEADER_BYTES + 3 * 4 + 800 };
+  qp_store *s = qp_store_open(dir, 2 * SIZE + 100, err, sizeof err);
+  assert(s);
+
+  // Written in pieces, read whole. Read in other pieces.
+  qp_span put[] = {{x, sizeof x}, {NULL, 0}, {y, sizeof y}};
+  size_t n;
+  assert(qp_store_put_spans(s, ns, a, 3, 77, put, 3, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1 && n == 800);
+  assert(!memcmp(out, x, sizeof x) && !memcmp(out + sizeof x, y, sizeof y));
+  memset(out, 0, sizeof out);
+  qp_span get[] = {{out, 1}, {out + 1, 699}, {out + 700, 100}};
+  assert(qp_store_get_spans(s, ns, a, 3, get, 3) == 1);
+  assert(!memcmp(out, x, sizeof x) && !memcmp(out + sizeof x, y, sizeof y));
+  // Pieces of another total size: refused, and the record stays.
+  assert(qp_store_get_spans(s, ns, a, 3, get, 2) == 0);
+  assert(qp_store_get_spans(s, ns, a, 3, get, 3) == 1);
+  assert(qp_store_put_spans(s, ns, b, 4, 0, (qp_span[]){{NULL, 5}}, 1, err, sizeof err) == -1);
+
+  // The walk sees one namespace, with the tags, also after a restart.
+  assert(qp_store_put_spans(s, other, c, 1, 5, put, 3, err, sizeof err) == 1);
+  for (int restart = 0; restart < 2; ++restart) {
+    qp_record r;
+    uint32_t at = 0;
+    assert(qp_store_next(s, ns, &at, &r) && r.tag == 77);
+    assert(r.id_count == 3 && !memcmp(r.ids, a, sizeof a));
+    assert(!qp_store_next(s, ns, &at, &r));
+    at = 0;
+    assert(qp_store_next(s, other, &at, &r) && r.tag == 5 && r.id_count == 1 && r.ids[0] == 9);
+    assert(!qp_store_next(s, other, &at, &r));
+    qp_store_close(s);
+    assert((s = qp_store_open(dir, 2 * SIZE + 100, err, sizeof err)));
+  }
+  assert(!qp_store_next(NULL, ns, &(uint32_t){0}, &(qp_record){0}));
+
+  // a is the older one. Held, it stays, and b takes the other's place.
+  qp_stats st;
+  qp_store_hold(s, ns, a, 3);
+  assert(!qp_store_drop(s, ns, a, 3));
+  assert(qp_store_put(s, ns, b, 4, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, other, c, 1, out, sizeof out, &n) == 0);
+  // What fits only in its place is skipped, and drops nothing else.
+  static char big[1000];
+  assert(qp_store_put(s, ns, c, 1, big, sizeof big, err, sizeof err) == 0);
+  qp_store_stats(s, &st);
+  assert(st.entries == 2);
+  // Letting go counts as a use: now b is the older one.
+  qp_store_hold(s, NULL, NULL, 0);
+  assert(qp_store_put(s, other, c, 1, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, b, 4, out, sizeof out, &n) == 0);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1);
+  // Holding what isn't there holds nothing.
+  qp_store_hold(s, ns, b, 4);
+  assert(qp_store_drop(s, ns, a, 3) && !qp_store_drop(s, ns, a, 3));
+  assert(qp_store_drop(s, other, c, 1));
+  qp_store_stats(s, &st);
+  assert(!st.entries && !st.bytes);
+
+  // Files of earlier versions have no tag.
+  assert(qp_store_put_spans(s, ns, a, 3, 77, put, 3, err, sizeof err) == 1);
+  qp_store_close(s);
+  clear_tag(dir);
+  assert((s = qp_store_open(dir, 2 * SIZE, err, sizeof err)));
+  qp_record r;
+  assert(qp_store_next(s, ns, &(uint32_t){0}, &r) && !r.tag && r.id_count == 3);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1 && n == 800);
+  qp_store_close(s);
+  rm_tree(dir);
+}
+
 static void test_private_and_namespace(void) {
   char root[256], mdir[256], lib[256], err[256];
   snprintf(root, sizeof root, "/tmp/quench_ppriv_%ld", (long)getpid());
@@ -287,6 +388,7 @@ int main(void) {
   test_sha256();
   test_store_lifecycle();
   test_recency_after_restart();
+  test_records();
   test_private_and_namespace();
   puts("park_store_test: ok");
   return 0;

@@ -544,8 +544,8 @@ static uint32_t match_prefix(mg15_engine *e, const qd_engine_request *q,
     memcpy(stage_data(e->g.logits), e->state.saved_logits, (size_t)e->g.cfg.vocab * 2u);
     *(uint32_t *)stage_data(e->g.token) = e->state.saved_token;
   }
-  r->reuse_source = m.parked ? QD_REUSE_PARKED : m.exact ? QD_REUSE_EXACT
-                    : m.reused ? QD_REUSE_LIVE : QD_REUSE_NONE;
+  r->reuse_source = m.disk ? QD_REUSE_PREFIX_DISK : m.parked ? QD_REUSE_PARKED
+                    : m.exact ? QD_REUSE_EXACT : m.reused ? QD_REUSE_LIVE : QD_REUSE_NONE;
   r->reused = m.reused;
   return m.reused;
 }
@@ -843,7 +843,10 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
         r->park_s += now() - tp;
       }
       if (cancelled) {
-        reset_state(e);
+        // Conversations that get saved outlast a cancelled prompt: this one
+        // stays live, as far as it was read.
+        if (!mg15_park_saves(e->park))
+          reset_state(e);
         r->chunks = chunks;
         r->chunk_seconds = e->chunk_s;
         return 0;
@@ -1252,8 +1255,9 @@ static void mg15_close(qd_adapter *a) {
   mg15_engine *e = (mg15_engine *)a;
   if (!e)
     return;
-  mg15_prefix_close(&e->disk);
+  mg15_park_save_all(e->park, e->failed ? NULL : &e->state);
   mg15_park_close(e->park);
+  mg15_prefix_close(&e->disk);
   qd_copy_free(&e->copier);
   qs_close(e->sampler);
   qd_weights_free(e->draft_weights);
@@ -1323,9 +1327,9 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
 
   int disk = options->glimmer_prefix_dir && *options->glimmer_prefix_dir;
   if (disk != !!options->glimmer_prefix_bytes ||
-      (disk && (!options->park_count || !options->park_bytes))) {
-    fail_msg(error, error_size, "Glimmer disk prefix reuse requires a directory, "
-             "a disk budget and host parking");
+      ((disk || options->save_chats) && (!disk || !options->park_count || !options->park_bytes))) {
+    fail_msg(error, error_size, "Glimmer disk prefix reuse and saved conversations require "
+             "a directory, a disk budget and host parking");
     mg15_close((qd_adapter *)e);
     return NULL;
   }
@@ -1402,6 +1406,15 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
                          options->glimmer_prefix_bytes, error, error_size)) {
       mg15_close((qd_adapter *)e);
       return NULL;
+    }
+    if (options->save_chats) {
+      if (mg15_chat_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
+                        mg15_ring_slots(&e->g), key_rows, e->disk.chat_key)) {
+        fail_msg(error, error_size, "cannot identify files for saved Glimmer conversations");
+        mg15_close((qd_adapter *)e);
+        return NULL;
+      }
+      mg15_park_save_chats(e->park, &e->disk, stage_span);
     }
   }
   e->bind_s = now() - t0;

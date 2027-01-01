@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -127,18 +128,33 @@ static void sha_final(qp_sha_ctx *c, uint8_t out[32]) {
   }
 }
 
-void qp_sha256(const void *data, size_t len, uint8_t out[32]) {
+// Payloads can be gigabytes, so they take the system's SHA-256 where there is
+// one. It counts bytes in 32 bits, and macOS refuses a single read or write
+// of 2 GiB or more: both go piece by piece.
+enum { QPK_PIECE = 64 << 20 };
+
 #ifdef __APPLE__
-  // Snapshot payloads can be hundreds of MiB. Use the system SHA-256
-  // implementation without truncating the length of a larger record.
-  if (len && len <= UINT32_MAX && CC_SHA256(data, (CC_LONG)len, out))
-    return;
+typedef CC_SHA256_CTX qp_digest;
+static void digest_init(qp_digest *c) { CC_SHA256_Init(c); }
+static void digest_piece(qp_digest *c, const void *p, size_t n) { CC_SHA256_Update(c, p, (CC_LONG)n); }
+static void digest_final(qp_digest *c, uint8_t out[32]) { CC_SHA256_Final(out, c); }
+#else
+typedef qp_sha_ctx qp_digest;
+static void digest_init(qp_digest *c) { sha_init(c); }
+static void digest_piece(qp_digest *c, const void *p, size_t n) { sha_update(c, p, n); }
+static void digest_final(qp_digest *c, uint8_t out[32]) { sha_final(c, out); }
 #endif
-  qp_sha_ctx c;
-  sha_init(&c);
-  if (len)
-    sha_update(&c, data, len);
-  sha_final(&c, out);
+
+static size_t piece_at(size_t at, size_t len) {
+  return len - at < QPK_PIECE ? len - at : QPK_PIECE;
+}
+
+void qp_sha256(const void *data, size_t len, uint8_t out[32]) {
+  qp_digest c;
+  digest_init(&c);
+  for (size_t at = 0, n; at < len; at += n)
+    digest_piece(&c, (const char *)data + at, n = piece_at(at, len));
+  digest_final(&c, out);
 }
 
 static void put_le32(uint8_t *p, uint32_t v) {
@@ -189,7 +205,7 @@ void qp_namespace_hash(const char *arch, const char *model_digest,
 //   [4..7]   version = 1
 //   [8..39]  ns_hash (32 B)
 //   [40..43] id_count (uint32)
-//   [44..47] reserved = 0
+//   [44..47] tag (uint32), the caller's own number. 0 in files of earlier versions
 //   [48..55] payload_len (uint64)
 //   [56..87] payload_sha256 (32 B)
 //   [88..]   ids[id_count] (uint32 LE each) + payload[payload_len]
@@ -205,7 +221,7 @@ typedef struct {
   uint8_t key[32];
   uint8_t ns_hash[32];
   uint32_t *ids;
-  uint32_t id_count;
+  uint32_t id_count, tag;
   uint64_t file_bytes;
   uint64_t payload_len;
   uint64_t tick;
@@ -221,6 +237,8 @@ struct qp_store {
   uint32_t count;
   uint32_t cap;
   uint64_t hits, misses, evictions, corruptions;
+  uint8_t held[32]; // the key of an entry that must stay (qp_store_hold)
+  uint64_t held_bytes; // its file size, 0 for none
 };
 
 static void key_hash(const uint8_t ns_hash[32], const uint32_t *ids,
@@ -395,10 +413,9 @@ static void load_existing(qp_store *s) {
     }
     uint32_t ver = get_le32(hdr + 4);
     uint32_t id_count = get_le32(hdr + 40);
-    uint32_t reserved = get_le32(hdr + 44);
     uint64_t payload_len = get_le64(hdr + 48);
     uint64_t id_bytes = 0, expect = 0;
-    if (memcmp(hdr, QPK_MAGIC, 4) != 0 || ver != QPK_VERSION || reserved != 0 ||
+    if (memcmp(hdr, QPK_MAGIC, 4) != 0 || ver != QPK_VERSION ||
         id_count > QPK_MAX_IDS ||
         ckd_mul(&id_bytes, (uint64_t)id_count, 4u) ||
         ckd_add(&expect, (uint64_t)QPK_HEADER_BYTES, id_bytes) ||
@@ -437,6 +454,7 @@ static void load_existing(qp_store *s) {
     }
     e.ids = ids;
     e.id_count = id_count;
+    e.tag = get_le32(hdr + 44);
     e.file_bytes = expect;
     e.payload_len = payload_len;
     e.tick = mtime_tick(&st);
@@ -448,15 +466,29 @@ static void load_existing(qp_store *s) {
   closedir(d);
 }
 
+static int is_held(const qp_store *s, const qp_entry *e) {
+  return s->held_bytes && !memcmp(e->key, s->held, 32);
+}
+
 static void evict_to_budget(qp_store *s, uint64_t reserve) {
-  while (s->count > 0 && (s->bytes > s->max_bytes || reserve > s->max_bytes - s->bytes)) {
-    uint32_t oldest = 0;
-    for (uint32_t i = 1; i < s->count; ++i)
-      if (s->entries[i].tick < s->entries[oldest].tick)
+  while (s->bytes > s->max_bytes || reserve > s->max_bytes - s->bytes) {
+    uint32_t oldest = s->count;
+    for (uint32_t i = 0; i < s->count; ++i)
+      if (!is_held(s, &s->entries[i]) &&
+          (oldest == s->count || s->entries[i].tick < s->entries[oldest].tick))
         oldest = i;
+    if (oldest == s->count)
+      return;
     drop_entry_at(s, oldest, 1);
     s->evictions++;
   }
+}
+
+// macOS needs free space to swap when memory runs low, which is when
+// conversations get saved. Unknown counts as enough: the write then fails.
+static int disk_has_room(const qp_store *s, uint64_t total) {
+  struct statvfs v;
+  return statvfs(s->dir, &v) || (uint64_t)v.f_bavail * v.f_frsize / 4u >= total;
 }
 
 qp_store *qp_store_open(const char *dir, uint64_t max_bytes, char *err,
@@ -492,10 +524,36 @@ void qp_store_close(qp_store *s) {
   free(s);
 }
 
-int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
-                 uint32_t id_count, const void *payload, size_t payload_len,
-                 char *err, size_t err_size) {
-  if (!s || !ns_hash || (id_count && !ids) || (payload_len && !payload))
+static int spans_bytes(const qp_span *spans, size_t count, uint64_t *total) {
+  *total = 0;
+  for (size_t i = 0; i < count; ++i)
+    if ((spans[i].bytes && !spans[i].data) || ckd_add(total, *total, (uint64_t)spans[i].bytes))
+      return -1;
+  return 0;
+}
+
+// Move the payload between the file and the spans, and digest it on the way.
+static int transfer(int fd, const qp_span *spans, size_t count, int to_file, uint8_t digest[32]) {
+  qp_digest c;
+  digest_init(&c);
+  for (size_t i = 0; i < count; ++i)
+    for (size_t at = 0, n; at < spans[i].bytes; at += n) {
+      char *p = (char *)spans[i].data + at;
+      n = piece_at(at, spans[i].bytes);
+      if (to_file ? write_all_fd(fd, p, n) : read_all_fd(fd, p, n))
+        return -1;
+      digest_piece(&c, p, n);
+    }
+  digest_final(&c, digest);
+  return 0;
+}
+
+int qp_store_put_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                       uint32_t id_count, uint32_t tag, const qp_span *spans,
+                       size_t span_count, char *err, size_t err_size) {
+  uint64_t payload_len = 0;
+  if (!s || !ns_hash || (id_count && !ids) || (span_count && !spans) ||
+      spans_bytes(spans, span_count, &payload_len))
     return -1;
   if (id_count > QPK_MAX_IDS) {
     if (err_size)
@@ -505,7 +563,7 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   uint64_t id_bytes = 0, total = 0;
   if (ckd_mul(&id_bytes, (uint64_t)id_count, 4u) ||
       ckd_add(&total, (uint64_t)QPK_HEADER_BYTES, id_bytes) ||
-      ckd_add(&total, total, (uint64_t)payload_len)) {
+      ckd_add(&total, total, payload_len)) {
     if (err_size)
       snprintf(err, err_size, "park record size overflow");
     return -1;
@@ -513,15 +571,15 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   if (total > s->max_bytes)
     return 0;
 
-  uint8_t key[32], digest[32];
+  uint8_t key[32];
   key_hash(ns_hash, ids, id_count, key);
-  qp_sha256(payload, payload_len, digest);
-
   int existing = find_entry(s, key);
   if (existing >= 0) {
     mark_used(s, &s->entries[existing]);
     return 1;
   }
+  if (total > s->max_bytes - s->held_bytes || !disk_has_room(s, total))
+    return 0;
 
   uint8_t hdr[QPK_HEADER_BYTES];
   memset(hdr, 0, sizeof hdr);
@@ -529,8 +587,8 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   put_le32(hdr + 4, QPK_VERSION);
   memcpy(hdr + 8, ns_hash, 32);
   put_le32(hdr + 40, id_count);
-  put_le64(hdr + 48, (uint64_t)payload_len);
-  memcpy(hdr + 56, digest, 32);
+  put_le32(hdr + 44, tag);
+  put_le64(hdr + 48, payload_len);
 
   uint8_t *raw_ids = id_count ? malloc((size_t)id_bytes) : NULL;
   uint32_t *copy_ids = id_count ? malloc((size_t)id_bytes) : NULL;
@@ -568,18 +626,21 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   int rc = write_all_fd(fd, hdr, sizeof hdr);
   if (!rc && id_count)
     rc = write_all_fd(fd, raw_ids, (size_t)id_bytes);
-  if (!rc && payload_len)
-    rc = write_all_fd(fd, payload, payload_len);
+  if (!rc)
+    rc = transfer(fd, spans, span_count, 1, hdr + 56);
+  // The digest is known only now. Until the rename nobody reads the file.
+  if (!rc)
+    rc = pwrite(fd, hdr + 56, 32, 56) == 32 ? 0 : -1;
   if (!rc)
     rc = fsync(fd);
   close(fd);
   free(raw_ids);
   if (rc || rename(tmp, final_path)) {
-    (void)unlink(tmp);
-    free(copy_ids);
     if (err_size)
       snprintf(err, err_size, "cannot commit %s: %s", final_path,
                strerror(errno));
+    (void)unlink(tmp);
+    free(copy_ids);
     return -1;
   }
   qp_entry e = {0};
@@ -587,8 +648,9 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   memcpy(e.ns_hash, ns_hash, 32);
   e.ids = copy_ids;
   e.id_count = id_count;
+  e.tag = tag;
   e.file_bytes = total;
-  e.payload_len = (uint64_t)payload_len;
+  e.payload_len = payload_len;
   e.tick = ++s->tick;
   if (push_entry(s, &e)) {
     free(copy_ids);
@@ -598,12 +660,18 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   return 1;
 }
 
-int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
-                 uint32_t id_count, void *out_buf, size_t out_cap,
-                 size_t *out_len) {
-  if (out_len)
-    *out_len = 0;
-  if (!s || !ns_hash || (id_count && !ids))
+int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                 uint32_t id_count, const void *payload, size_t payload_len,
+                 char *err, size_t err_size) {
+  qp_span all = {(void *)(uintptr_t)payload, payload_len};
+  return qp_store_put_spans(s, ns_hash, ids, id_count, 0, &all, 1, err, err_size);
+}
+
+int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                       uint32_t id_count, const qp_span *spans, size_t span_count) {
+  uint64_t bytes = 0;
+  if (!s || !ns_hash || (id_count && !ids) || (span_count && !spans) ||
+      spans_bytes(spans, span_count, &bytes))
     return -1;
   uint8_t key[32];
   key_hash(ns_hash, ids, id_count, key);
@@ -613,9 +681,7 @@ int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
     return 0;
   }
   qp_entry *e = &s->entries[idx];
-  if (out_len)
-    *out_len = (size_t)e->payload_len;
-  if (e->payload_len > out_cap)
+  if (e->payload_len != bytes)
     return 0;
   char path[4200];
   if (entry_path(s, e->key, path, sizeof path))
@@ -634,7 +700,7 @@ int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
             get_le32(hdr + 4) != QPK_VERSION ||
             memcmp(hdr + 8, ns_hash, 32) != 0 ||
             get_le32(hdr + 40) != id_count ||
-            get_le32(hdr + 44) != 0 ||
+            get_le32(hdr + 44) != e->tag ||
             get_le64(hdr + 48) != e->payload_len;
   if (!bad && id_count) {
     uint8_t *raw_ids = malloc((size_t)id_bytes);
@@ -649,15 +715,10 @@ int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
     }
     free(raw_ids);
   }
-  if (!bad && e->payload_len && read_all_fd(fd, out_buf, (size_t)e->payload_len))
-    bad = 1;
+  uint8_t digest[32];
+  if (!bad)
+    bad = transfer(fd, spans, span_count, 0, digest) || memcmp(digest, hdr + 56, 32) != 0;
   close(fd);
-  if (!bad) {
-    uint8_t digest[32];
-    qp_sha256(out_buf, (size_t)e->payload_len, digest);
-    if (memcmp(digest, hdr + 56, 32) != 0)
-      bad = 1;
-  }
   if (bad) {
     drop_entry_at(s, (uint32_t)idx, 1);
     s->corruptions++;
@@ -666,6 +727,61 @@ int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   }
   mark_used(s, e);
   s->hits++;
+  return 1;
+}
+
+int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                 uint32_t id_count, void *out_buf, size_t out_cap,
+                 size_t *out_len) {
+  if (out_len)
+    *out_len = 0;
+  if (!s || !ns_hash || (id_count && !ids))
+    return -1;
+  uint8_t key[32];
+  key_hash(ns_hash, ids, id_count, key);
+  int idx = find_entry(s, key);
+  size_t bytes = idx < 0 ? 0 : (size_t)s->entries[idx].payload_len;
+  if (out_len)
+    *out_len = bytes;
+  if (bytes > out_cap)
+    return 0;
+  return qp_store_get_spans(s, ns_hash, ids, id_count, &(qp_span){out_buf, bytes}, 1);
+}
+
+int qp_store_next(const qp_store *s, const uint8_t ns_hash[32], uint32_t *at,
+                  qp_record *out) {
+  while (s && *at < s->count) {
+    const qp_entry *e = &s->entries[(*at)++];
+    if (memcmp(e->ns_hash, ns_hash, 32))
+      continue;
+    *out = (qp_record){e->ids, e->id_count, e->tag};
+    return 1;
+  }
+  return 0;
+}
+
+void qp_store_hold(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                   uint32_t id_count) {
+  int idx = s->held_bytes ? find_entry(s, s->held) : -1;
+  if (idx >= 0)
+    mark_used(s, &s->entries[idx]);
+  s->held_bytes = 0;
+  if (!ids)
+    return;
+  key_hash(ns_hash, ids, id_count, s->held);
+  idx = find_entry(s, s->held);
+  if (idx >= 0)
+    s->held_bytes = s->entries[idx].file_bytes;
+}
+
+int qp_store_drop(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                  uint32_t id_count) {
+  uint8_t key[32];
+  key_hash(ns_hash, ids, id_count, key);
+  int idx = find_entry(s, key);
+  if (idx < 0 || is_held(s, &s->entries[idx]))
+    return 0;
+  drop_entry_at(s, (uint32_t)idx, 1);
   return 1;
 }
 

@@ -59,8 +59,8 @@ static const qd_adapter_ops *adapter_for(const char *directory, char *error,
   return ops;
 }
 
-// Options that the model cannot take: a capacity past its positions, or experts
-// on the SSD.
+// Options that the model cannot take: a capacity past its positions, experts on
+// the SSD, or saved conversations.
 static int refused(const char *directory, const qd_engine_options *o, char *error,
                       size_t error_size) {
   char ignored[256];
@@ -68,6 +68,10 @@ static int refused(const char *directory, const qd_engine_options *o, char *erro
   uint32_t limit = qd_model_positions(directory);
   if (o && o->expert_bytes && !(qd_capabilities(arch) & QD_CAP_SSD_EXPERTS)) {
     fail(error, error_size, "%s keeps all its weights in memory", qd_family(arch)->display_name);
+    return 1;
+  }
+  if (o && o->save_chats && arch != QD_ARCH_MUSE_GLIMMER) {
+    fail(error, error_size, "%s cannot save conversations", qd_family(arch)->display_name);
     return 1;
   }
   if (!o || o->capacity <= limit)

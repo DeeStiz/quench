@@ -357,6 +357,11 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 
 static int timer_stop;
 
+// --save-conversations applies to a registered Glimmer model with a disk cache.
+static int saves_chats(const model_slot *m) {
+  return m->arch == QD_ARCH_MUSE_GLIMMER && (m->park_dir || m->glimmer_prefix_dir);
+}
+
 // A slot as reopen() opens it, for the memory planner.
 static qs_model plan_request(const config *cfg, const model_slot *m) {
   return (qs_model){.name = m->name,
@@ -576,6 +581,53 @@ static void memory_shed(void *context, int level) {
       dropped, dropped == 1 ? "" : "s", (double)freed / (double)(1u << 20));
 }
 
+// ---- Stopping with --save-conversations -----------------------------------
+
+static int stop_pipe[2];
+
+static void on_stop(int number) {
+  int saved = errno;
+  uint8_t byte = (uint8_t)number;
+  (void)!write(stop_pipe[1], &byte, 1);
+  errno = saved;
+}
+
+// Closing the engine saves its conversations. The running request ends first,
+// as if its client had left. Then the signal ends the process after all.
+static void *save_and_stop(void *context) {
+  server *s = context;
+  uint8_t number = 0;
+  while (read(stop_pipe[0], &number, 1) < 0 && errno == EINTR)
+    ;
+  say("saving conversations before stopping");
+  atomic_store(&server_stopping, 1);
+  ql_snapshot open;
+  ql_get_snapshot(&s->lanes, &open);
+  if (open.lanes[QL_LANE_LLM].loaded) {
+    ql_acquire(&s->lanes, QL_LANE_LLM, 0);
+    qd_engine_close(s->engine);
+  }
+  kill(getpid(), number);
+  return NULL;
+}
+
+// Without the option a signal ends the server at once. With it, a second one does.
+static void watch_for_stop(server *s) {
+  pthread_t thread;
+  if (pipe(stop_pipe) || fcntl(stop_pipe[0], F_SETFD, FD_CLOEXEC) ||
+      fcntl(stop_pipe[1], F_SETFD, FD_CLOEXEC) ||
+      pthread_create(&thread, NULL, save_and_stop, s)) {
+    say("warning: conversations won't be saved when the server stops");
+    return;
+  }
+  pthread_detach(thread);
+  const int numbers[] = {SIGTERM, SIGINT, SIGHUP};
+  struct sigaction stop = {.sa_handler = on_stop, .sa_flags = SA_RESETHAND | SA_RESTART}, old;
+  for (size_t i = 0; i < sizeof numbers / sizeof *numbers; ++i)
+    if (!sigaction(numbers[i], NULL, &old) && old.sa_handler != SIG_IGN)
+      sigaction(numbers[i], &stop, NULL);
+}
+
 static void memory_start(server *s) {
   qsm_init(&s->memory, &(qsm_hooks){memory_try_lock, memory_unlock, memory_shed, s});
   if (qsm_start(&s->memory) < 0)
@@ -709,6 +761,7 @@ static int reopen(server *s) {
                          .park_count = s->cfg->park,
                          .prefix_dir = m->park_dir ? m->park_dir : m->glimmer_prefix_dir,
                          .prefix_bytes = m->park_dir ? m->park_disk_bytes : m->glimmer_prefix_bytes,
+                         .save_chats = s->cfg->save_chats && saves_chats(m),
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .prefill = m->cache.prefill,
@@ -2616,6 +2669,19 @@ static int set_disk_caches(config *cfg, const start_options *o) {
       say("Glimmer disk prefix cache enabled for registered Glimmer models. "
           "Prompt IDs and K/V are stored unencrypted.");
   }
+  if (cfg->save_chats) {
+    const model_slot *m = NULL;
+    for (uint32_t i = 0; i < cfg->model_count && !m; ++i)
+      if (saves_chats(&cfg->models[i]))
+        m = &cfg->models[i];
+    if (!m)
+      return usage_exit("--save-conversations requires a registered Muse Glimmer model and a "
+                        "disk cache (--park-dir or --glimmer-prefix-dir)");
+    if (!cfg->plan_only)
+      say("saving Glimmer conversations in %s. WARNING: prompts, replies and tool results are "
+          "stored unencrypted. Make sure this disk is encrypted, for example with FileVault.",
+          m->park_dir ? m->park_dir : m->glimmer_prefix_dir);
+  }
   return 0;
 }
 
@@ -2994,6 +3060,8 @@ int main(int argc, char **argv) {
   pthread_t timer, planner;
   int planning = cfg.model_count > 1 && !pthread_create(&planner, NULL, plan_alternates, &s);
   memory_start(&s);
+  if (cfg.save_chats)
+    watch_for_stop(&s);
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
     say("cannot start keep-warm timer");
     return 1;

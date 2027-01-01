@@ -223,7 +223,7 @@ For Glimmer GGUFs without a separate `tokenizer.json`, Quench reads the vocabula
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
 | `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |
-| `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
+| `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. With `--save-conversations`, whole conversations on disk. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse). [Structured replies](server-api.md#structured-replies) (`response_format: json_schema`, forced tools) are enforced via `glimmer_reply` in `src/chat_grammar.c`. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
 | `src/affine_format.{h,c}`, `src/affine_rows.metal` | Formats and kernels of [MLX affine matrices](#mlx-affine-checkpoints), shared with `src/ple.metal` and `src/staged.metal`. |
@@ -271,7 +271,9 @@ Open work is under [Next](current-status.md#next). A packed Q4 global KV cache w
 
 During prefill the server [checks for a disconnect](muse-glimmer-performance.md#cancelling-a-long-prompt) between chunks and
 sends progress comments on a [streaming response](server.md#request-queue).
-A reset discards the unfinished live turn. Independent checkpoints and
+A reset discards the unfinished live turn, unless
+[conversations are saved](server.md#save-whole-glimmer-conversations). Then the
+next prompt goes on from where the reading stopped. Independent checkpoints and
 parked conversations can still be reused within the memory budget.
 If early checkpoints are enabled and the last completed chunk is within
 the eligible range, the engine can keep that chunk boundary in spare
@@ -336,7 +338,9 @@ Compare the two in the exclusive GPU window with
 
 By default Glimmer discards parked data when the engine closes. On a
 trusted single-user machine, the server can also keep cold prefill
-checkpoints across engine restarts and model switches. Use the server-wide
+checkpoints across engine restarts and model switches, and with
+`--save-conversations` [whole conversations](server.md#save-whole-glimmer-conversations).
+For the checkpoints use the server-wide
 [`--park-dir` / `--park-disk-gib`](server.md#keep-the-prompt-cache-across-restarts)
 options (or `quench serve --workspace-cache`), or the Glimmer-only aliases below:
 

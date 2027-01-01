@@ -2,6 +2,41 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Glimmer conversations on disk
+
+January 1, 2027 on the 48 GiB M5 Max with macOS 27.3. Glimmer can go back only
+about 2,048 tokens, so it reads a conversation that has left memory from the
+start, or from an early checkpoint. The live server's log of December 29 to 31
+has four such messages that waited more than 100 s:
+
+| Prompt | First token | What had removed the conversation |
+| ---: | ---: | --- |
+| 83,094 tokens | 138 s | Other conversations, with `--park-gib 2` |
+| 77,521 tokens | 144 s | The same |
+| 81,713 tokens | 143 s | The same |
+| 68,403 tokens | 113 s | A 514-token request to another model |
+
+A limit of 4 GiB, which that server has now, leaves room for the first three.
+It doesn't help when the server switches models or stops.
+
+**Kept, off by default: [`--save-conversations`](server.md#save-whole-glimmer-conversations).**
+It writes a conversation to disk when it would leave memory.
+`tests/save_conversations_gpu.py` compares its replies with an engine that keeps
+everything in memory, and times a long conversation across a restart.
+
+- **Little is written.** In 19 days of that log the server left Glimmer 21 times,
+  through a switch or a restart, with a conversation of at least 2,048 tokens in
+  use. Saving each would have written about 6.9 GiB in all.
+- **Off by default** because the files hold prompts, replies and tool results
+  unencrypted. Whoever turns it on has to make sure the disk is encrypted.
+- **A cancelled prompt keeps its conversation** with the option. Without it, as
+  before, the engine forgets what a cancelled prompt had continued. A server that
+  stops ends its request the same way, so there would have been nothing to save.
+
+Not covered: a crash or power cut, conversations of other families, and files of
+another Quench build or macOS version, which are never read. Time on other Macs
+depends on the SSD and hasn't been measured.
+
 ## Documentation previews on Glimmer Quench4
 
 January 1, 2027 on the 48 GiB M5 Max with macOS 27.3, OpenCode 2.6.6 and the

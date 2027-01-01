@@ -98,6 +98,7 @@ nemochonk-convert-test
 server-queue-test
 server-compile-test
 server-queue-http-test
+save-conversations-http-test
 reasoning-budget-http-test
 tool-context-http-test
 replay-http-test
@@ -144,6 +145,7 @@ muse-glimmer-batch-test
 muse-glimmer-quantize-test
 muse-glimmer-compare-test
 muse-glimmer-config-test
+muse-glimmer-chats-test
 muse-glimmer-park-test
 muse-glimmer-prefix-test
 muse-glimmer-request-test

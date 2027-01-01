@@ -11,6 +11,13 @@ int mg15_prefix_key(const char *target, const char *assistant, const char *libra
                                  library, capacity, chunk, key);
 }
 
+int mg15_chat_key(const char *target, const char *assistant, const char *library,
+                  int int8_prefill, uint32_t slots, uint32_t chunk, uint8_t key[32]) {
+  // Bump for any incompatible change to what a saved conversation holds.
+  return qp_model_namespace_hash("muse_glimmer_chat", int8_prefill ? "bf16-a8" : "bf16", 1, target,
+                                 assistant, library, slots, chunk, key);
+}
+
 int mg15_prefix_open(mg15_prefix *d, const char *root, uint64_t budget,
                      char *error, size_t size) {
   if (!d) {

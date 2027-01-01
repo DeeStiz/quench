@@ -74,6 +74,9 @@ typedef struct {
     uint64_t prefix_bytes;
     uint64_t glimmer_prefix_bytes;
   };
+  // Glimmer: also save whole conversations in prefix_dir, unencrypted, when
+  // they would be dropped or the engine closes (mg15_park_save_chats).
+  int save_chats;
   // NemoChonk: Metal memory for the experts, in bytes, when they do not all fit.
   // The others are read from the SSD (src/expert_store.h). 0 loads them all.
   uint64_t expert_bytes;

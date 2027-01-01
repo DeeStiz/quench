@@ -5,8 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-enum { MAX_SLOTS = 64, MIN_HISTORY = 256 };
+// Reading a conversation back from disk takes as long as processing several
+// hundred tokens. MIN_SAVED is the shortest one saved and the least it must gain.
+enum { MAX_SLOTS = 64, MIN_HISTORY = 256, MIN_SAVED = 2048 };
 
 typedef enum { MG_CHAT, MG_PREFIX, MG_SHALLOW } snapshot_kind;
 
@@ -22,6 +25,8 @@ struct mg15_park {
   uint64_t limit, bytes;
   uint32_t capacity, count;
   int suspended;
+  const mg15_prefix *disk; // conversations are saved here; NULL if they aren't
+  mg15_span span;
   snapshot slots[MAX_SLOTS]; // oldest first
 };
 
@@ -47,12 +52,14 @@ static snapshot take(mg15_park *p, uint32_t index) {
   return s;
 }
 
+static void discard(mg15_park *p, uint32_t index);
+
 void mg15_park_pressure(mg15_park *p, int elevated) {
   if (!p)
     return;
   p->suspended = elevated;
   while (elevated && p->count)
-    free(take(p, 0).state.history);
+    discard(p, 0);
 }
 
 // slots[] is oldest first; remove from the highest index down.
@@ -72,7 +79,7 @@ uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed) {
       gone[drop[j]] = 1;
     for (uint32_t i = n; i-- > 0;)
       if (gone[i])
-        free(take(p, i).state.history);
+        discard(p, i);
   }
   if (freed)
     *freed = before - (p ? p->bytes : 0);
@@ -80,6 +87,8 @@ uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed) {
 }
 
 void mg15_park_close(mg15_park *p) {
+  if (p)
+    p->disk = NULL;
   mg15_park_pressure(p, 1);
   free(p);
 }
@@ -119,20 +128,39 @@ static size_t draft_bytes(const mg15_graph *g, const mg15_state *s) {
   return (size_t)n * MGDF_KV * sizeof(uint16_t);
 }
 
-// Copy the caches of s->valid positions between the device and `cursor`.
+typedef struct {
+  uint32_t buffer;
+  size_t bytes; // from its front
+} cache_part;
+
+enum { MAX_PARTS = 2 * (MG15_MAX_LAYERS + MGDF_LAYERS) };
+
+// The caches of s->valid positions, in the order every copy of them has.
+static uint32_t cache_parts(const mg15_graph *g, const mg15_state *s, cache_part part[MAX_PARTS]) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i) {
+    size_t bytes = layer_bytes(g, i, s);
+    part[n++] = (cache_part){g->layers[i].kc, bytes};
+    part[n++] = (cache_part){g->layers[i].vc, bytes};
+  }
+  for (uint32_t i = 0; g->draft && i < MGDF_LAYERS; ++i) {
+    size_t bytes = draft_bytes(g, s);
+    part[n++] = (cache_part){g->draft->layer[i].kc, bytes};
+    part[n++] = (cache_part){g->draft->layer[i].vc, bytes};
+  }
+  return n;
+}
+
+// Copy them between the device and `cursor`.
 static int copy_caches(const mg15_graph *g, mg15_copy copy, const mg15_state *s,
                        uint8_t *cursor, int restore) {
   if (restore && mg15_reserve(g, s->valid))
     return -1;
-  for (uint32_t i = 0; i < g->cfg.layers + (g->draft ? MGDF_LAYERS : 0u); ++i) {
-    int target = i < g->cfg.layers;
-    const mgdf_layer *d = target ? NULL : &g->draft->layer[i - g->cfg.layers];
-    size_t bytes = target ? layer_bytes(g, i, s) : draft_bytes(g, s);
-    uint32_t pair[] = {target ? g->layers[i].kc : d->kc, target ? g->layers[i].vc : d->vc};
-    for (int v = 0; v < 2; ++v, cursor += bytes)
-      if (copy(pair[v], cursor, bytes, restore))
-        return -1;
-  }
+  cache_part part[MAX_PARTS];
+  uint32_t n = cache_parts(g, s, part);
+  for (uint32_t i = 0; i < n; cursor += part[i++].bytes)
+    if (copy(part[i].buffer, cursor, part[i].bytes, restore))
+      return -1;
   return 0;
 }
 
@@ -173,6 +201,162 @@ static uint64_t state_bytes(const mg15_park *p, const mg15_state *live) {
     bytes += 2u * layer_bytes(p->g, i, live);
   bytes += 2u * MGDF_LAYERS * draft_bytes(p->g, live);
   return bytes;
+}
+
+// ---- Conversations on disk ------------------------------------------------
+//
+// A record has the conversation's IDs and, as its tag, how far the rings were
+// written. Its payload is that position again, now under the digest, and the
+// caches. The prompt's scores are left out: an exact retry runs its last ID.
+
+// The device's own memory, so that saving and loading need no room in host
+// memory, of which there may be none left. NULL on failure; the caller frees it.
+static qp_span *device_spans(const mg15_park *p, const mg15_state *s, uint32_t *written,
+                             size_t *count) {
+  cache_part part[MAX_PARTS];
+  uint32_t parts = cache_parts(p->g, s, part);
+  size_t room = 2u * MAX_PARTS, n = 1;
+  qp_span *list = malloc(room * sizeof *list);
+  if (!list)
+    return NULL;
+  list[0] = (qp_span){written, sizeof *written};
+  for (uint32_t i = 0; i < parts; ++i)
+    for (size_t at = 0, k = 0; at < part[i].bytes; at += k) {
+      if (n == room) {
+        qp_span *grown = realloc(list, (room *= 2u) * sizeof *list);
+        if (!grown) {
+          free(list);
+          return NULL;
+        }
+        list = grown;
+      }
+      void *data = p->span(part[i].buffer, at, &k);
+      if (!data || !k) {
+        free(list);
+        return NULL;
+      }
+      if (k > part[i].bytes - at)
+        k = part[i].bytes - at;
+      list[n++] = (qp_span){data, k};
+    }
+  *count = n;
+  return list;
+}
+
+// A record as the state it was, without its caches.
+static mg15_state recorded(const qp_record *r) {
+  return (mg15_state){.valid = r->id_count, .written = r->tag,
+                      .history = (uint32_t *)(uintptr_t)r->ids};
+}
+
+static double seconds(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void save_spans(const mg15_park *p, const mg15_state *s, const qp_span *spans,
+                       size_t count) {
+  qp_store *store = p->disk->store;
+  const uint8_t *key = p->disk->chat_key;
+  double start = seconds(), mib = 0.0;
+  for (size_t i = 0; i < count; ++i)
+    mib += (double)spans[i].bytes / (1 << 20);
+  char error[160] = "";
+  int rc = qp_store_put_spans(store, key, s->history, s->valid, s->written, spans, count,
+                              error, sizeof error);
+  if (rc != 1) {
+    fprintf(stderr, "Glimmer conversation of %u tokens (%.0f MiB) not saved: %s\n", s->valid, mib,
+            rc ? error : "the disk or its limit has no room");
+    return;
+  }
+  fprintf(stderr, "Glimmer conversation of %u tokens (%.0f MiB) saved in %.2f s\n", s->valid, mib,
+          seconds() - start);
+  // Earlier states of the same conversation would only take up space.
+  uint32_t slots = mg15_ring_slots(p->g);
+  qp_record r;
+  for (uint32_t at = 0; qp_store_next(store, key, &at, &r);) {
+    mg15_state old = recorded(&r);
+    int same = old.valid == s->valid &&
+               !memcmp(old.history, s->history, s->valid * sizeof *s->history);
+    if (!same && match(&old, s->history, s->valid, slots, p->g->cfg.sliding_window).reused &&
+        qp_store_drop(store, key, r.ids, r.id_count))
+      at = 0; // dropping one moves the others
+  }
+}
+
+static void save_live(const mg15_park *p, const mg15_state *live) {
+  if (!p->disk || live->valid < MIN_SAVED)
+    return;
+  uint32_t written = live->written;
+  size_t count;
+  qp_span *spans = device_spans(p, live, &written, &count);
+  if (spans)
+    save_spans(p, live, spans, count);
+  free(spans);
+}
+
+// Free a snapshot. A whole conversation goes to disk first.
+static void discard(mg15_park *p, uint32_t index) {
+  snapshot s = take(p, index);
+  if (p->disk && s.type == MG_CHAT && s.state.valid >= MIN_SAVED) {
+    size_t skip = s.state.valid * sizeof(uint32_t) +
+                  (s.state.saved_count ? p->g->cfg.vocab * sizeof(uint16_t) : 0u);
+    save_spans(p, &s.state,
+               (qp_span[]){{&s.state.written, sizeof s.state.written},
+                           {(uint8_t *)s.state.history + skip, (size_t)s.bytes - skip}},
+               2);
+  }
+  free(s.state.history);
+}
+
+// Read a record into the device's caches. Returns 1, 0 if it was missing or
+// damaged and is now deleted, or -1 if there is no memory for its caches.
+static int load(const mg15_park *p, const qp_record *r, mg15_state *live) {
+  qp_store *store = p->disk->store;
+  const uint8_t *key = p->disk->chat_key;
+  mg15_state s = recorded(r);
+  uint32_t written = 0;
+  size_t count;
+  // Until the whole record has been checked, the caches are part old, part new.
+  live->valid = live->written = live->saved_count = 0;
+  memcpy(live->history, s.history, s.valid * sizeof *s.history);
+  qp_span *spans = mg15_reserve(p->g, s.valid) ? NULL : device_spans(p, &s, &written, &count);
+  if (!spans)
+    return -1;
+  int ok = qp_store_get_spans(store, key, live->history, s.valid, spans, count) == 1 &&
+           written == s.written;
+  free(spans);
+  if (!ok) {
+    qp_store_drop(store, key, live->history, s.valid);
+    return 0;
+  }
+  live->valid = s.valid;
+  live->written = written;
+  return 1;
+}
+
+void mg15_park_save_chats(mg15_park *p, const mg15_prefix *disk, mg15_span span) {
+  if (!p)
+    return;
+  p->disk = disk->store ? disk : NULL;
+  p->span = span;
+}
+
+int mg15_park_saves(const mg15_park *p) { return p && p->disk; }
+
+void mg15_park_save_all(mg15_park *p, const mg15_state *live) {
+  if (!mg15_park_saves(p))
+    return;
+  // The live one first: the system may end the process before the last. Held,
+  // it also outlasts the others in a small store.
+  if (live) {
+    save_live(p, live);
+    qp_store_hold(p->disk->store, p->disk->chat_key, live->history, live->valid);
+  }
+  while (p->count)
+    discard(p, 0);
+  qp_store_hold(p->disk->store, NULL, NULL, 0);
 }
 
 // A restore needs the incoming bytes until the transfer finishes. Do
@@ -227,7 +411,7 @@ static snapshot *save(mg15_park *p, mg15_state *live, snapshot_kind type) {
       ++i;
     if (i == p->count && type == MG_PREFIX)
       return NULL;
-    free(take(p, i < p->count ? i : 0u).state.history);
+    discard(p, i < p->count ? i : 0u);
   }
   snapshot slot = {.state = *live, .bytes = bytes, .type = type};
   slot.state.history = malloc((size_t)bytes);
@@ -299,12 +483,24 @@ uint32_t mg15_park_resume(mg15_park *p, const mg15_prefix *disk, mg15_state *liv
   return n;
 }
 
-mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
-                            const uint32_t *ids, uint32_t count) {
+uint32_t mg15_ring_slots(const mg15_graph *g) {
   uint32_t slots = g->capacity;
   for (uint32_t i = 0; i < g->cfg.layers; ++i)
     if (g->cfg.is_sliding[i] && g->layers[i].slots < slots)
       slots = g->layers[i].slots;
+  return slots;
+}
+
+// Park a conversation that is about to lose the device's caches. If host memory
+// has no room for it, it goes straight to disk.
+static void park(mg15_park *p, mg15_state *live) {
+  if (!save(p, live, MG_CHAT))
+    save_live(p, live);
+}
+
+mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
+                            const uint32_t *ids, uint32_t count) {
+  uint32_t slots = mg15_ring_slots(g);
   mg15_match best = match(live, ids, count, slots, g->cfg.sliding_window);
   if (!p || best.exact || best.reused == count)
     return best;
@@ -320,14 +516,36 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
       index = i;
     }
   }
-  if (best.parked) {
+  qp_record next, found = {0};
+  uint32_t least = best.reused + MIN_SAVED;
+  for (uint32_t at = 0; p->disk && qp_store_next(p->disk->store, p->disk->chat_key, &at, &next);) {
+    mg15_state s = recorded(&next);
+    mg15_match m = match(&s, ids, count, slots, g->cfg.sliding_window);
+    if (s.valid <= g->capacity && m.reused >= least) {
+      best = m;
+      best.disk = 1;
+      found = next;
+      least = m.reused + 1u;
+    }
+  }
+  if (best.disk) {
+    // Making room for the outgoing conversation must not delete this one.
+    qp_store_hold(p->disk->store, p->disk->chat_key, found.ids, found.id_count);
+    park(p, live);
+    qp_store_hold(p->disk->store, NULL, NULL, 0);
+    int loaded = load(p, &found, live);
+    if (!loaded) // choose among the others
+      return mg15_park_select(p, g, live, ids, count);
+    if (loaded < 0)
+      best = (mg15_match){0};
+  } else if (best.parked) {
     // Detach before admission, even with just one slot. Keep shared prefix
     // marks reusable if the outgoing conversation leaves space for them.
     snapshot s = take(p, index);
     // The detached payload remains resident until transfer finishes.
     // Account for it even while the outgoing KV is being copied.
     p->limit -= s.bytes;
-    save(p, live, MG_CHAT);
+    park(p, live);
     if (transfer(p, &s, live, 1))
       best = (mg15_match){0};
     p->limit += s.bytes;
@@ -338,7 +556,7 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
       free(s.state.history);
     }
   } else if (!best.reused || (best.shared < live->valid && live->valid - best.shared > g->cfg.sliding_window)) {
-    save(p, live, MG_CHAT);
+    park(p, live);
   }
   return best;
 }
