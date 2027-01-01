@@ -467,7 +467,7 @@ static void test_random(void) {
     uint32_t n, add = 1 + rnd(600), other = rnd(7);
     t = &talks[rnd(7)];
     if (t->count && rnd(40)) {
-      // Goes on near its end: a reply comes back without its reasoning.
+      // Goes on near its end: a client may change the last reply.
       uint32_t cut = rnd(4) ? rnd(40) : rnd(500);
       n = t->count > cut ? t->count - cut : 0;
       memcpy(ids, t->ids, n * sizeof *ids);

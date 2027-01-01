@@ -39,13 +39,12 @@ of the engine:
   A server that a signal stopped while it read another prompt gave the same second
   reply after its restart as one that kept running.
   `tests/save_conversations_gpu.py` repeats all of this.
-- **Which state to keep.** OpenCode sends replies back without their reasoning.
-  After a long one the next prompt differs from the conversation further back than
-  Glimmer can go, so it is read again. Then the conversation has two states, and
-  the older one may be saved last. The first version took the last one saved for
-  the newest and deleted the other. Random requests against simulated caches found
-  it after 2,844 steps. `make muse-glimmer-chats-test` now covers that case and
-  runs 800 such steps.
+- **Which state to keep.** A prompt that changes something further back than
+  Glimmer can go is read again. The conversation then has two states in memory,
+  and the older one may be saved last. The first version took the last one saved
+  for the newest and deleted the other. Random requests against simulated caches
+  found it after 2,844 steps. `make muse-glimmer-chats-test` now covers that case
+  and runs 800 such steps.
 - **Little is written.** In 19 days of that log the server left Glimmer 21 times,
   through a switch or a restart, with a conversation of at least 2,048 tokens in
   use. Saving each would have written about 6.9 GiB in all.
