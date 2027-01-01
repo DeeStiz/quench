@@ -194,7 +194,7 @@ The programs are in `build/`, so type `build/quench` where the steps above say `
 | Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
 | **M5** | Supported | Verified and measured on a 48 GiB M5 Max with macOS 27. |
-| **M1** | Unverified | On macOS 27, the 24- and 32-core M1 Max passed Qwen4 prompt checks. The [0.4.2 report](docs/hardware.md#m1-max-reports) covers a 142,898-token Qwen4 prompt, Inkling-2 Mini and Muse Glimmer 1.5 on the 24-core Mac. Other M1 chips remain untested. |
+| **M1** | Unverified | On macOS 27, the 24- and 32-core M1 Max passed Qwen4 prompt checks, the 32-core one [on 0.5.0](docs/hardware.md#m1-max-reports). The 0.4.2 report covers a 142,898-token Qwen4 prompt, Inkling-2 Mini and Muse Glimmer 1.5 on the 24-core Mac. Other M1 chips remain untested. |
 | **M2 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
 | **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
 | **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |
