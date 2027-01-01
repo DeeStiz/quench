@@ -143,13 +143,19 @@ function repeatedLines(input, value, byPath) {
   return result.join("\n")
 }
 
-export function reduceContext(ctx, compacting = false, stable = false) {
+// Sessions whose last ordinary request was too long for the read index below.
+// A summary request no longer holds the newest reads and can fall under the
+// limit, but it has to start with the same text as the conversation. The
+// server reuses a prompt only up to its first difference.
+const crowded = new Set()
+
+export function reduceContext(ctx, phase = "context", stable = false) {
   if (ctx.model?.providerID !== "quench" || ctx.model.id !== model) return
   const seen = new Set()
   for (const part of ctx.system) {
     if (typeof part.text === "string") part.text = uniqueRules(part.text, seen)
   }
-  if (!compacting && !ctx.system.some(p => p.text === guide)) ctx.system.push({type:"text", text:guide})
+  if (!ctx.system.some(p => p.text === guide)) ctx.system.push({type:"text", text:guide})
   const calls = new Map()
   const searches = new Set()
   const reads = []
@@ -176,7 +182,7 @@ export function reduceContext(ctx, compacting = false, stable = false) {
           // Shorter results do not count toward quench-context's
           // budget for large reads. Count every other read conservatively.
           if (value.length >= 4096) chars += value.length
-        } else if (matches && !compacting && part.name === "grep") {
+        } else if (matches && part.name === "grep") {
           value = repeatedSearch(value, searches)
         }
         return value === part.result.value ? part : {...part, result:{...part.result, value}}
@@ -187,7 +193,9 @@ export function reduceContext(ctx, compacting = false, stable = false) {
   // OpenCode 2.6.3 can send the context output directly. Check the size
   // after previews, before indexing reads. At 135,000 characters the
   // separate quench-context hook may remove the earlier copy.
-  if (compacting || (!stable && chars >= 135000)) return
+  const long = !stable && (chars >= 135000 || (phase === "compaction" && crowded.has(ctx.sessionID)))
+  if (phase === "context") long ? crowded.add(ctx.sessionID) : crowded.delete(ctx.sessionID)
+  if (long) return
   const byPath = new Map()
   for (const {message, index, input} of reads) {
     const part = message.content[index]
@@ -208,6 +216,6 @@ export default {
   async setup(api) {
     const stable = process.env.QUENCH_STABLE_READS === "1"
     for (const phase of ["context", "compaction", "generate"])
-      await api.session.hook(phase, ctx => reduceContext(ctx, phase === "compaction", stable))
+      await api.session.hook(phase, ctx => reduceContext(ctx, phase, stable))
   },
 }

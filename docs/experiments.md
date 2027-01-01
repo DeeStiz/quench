@@ -2,6 +2,69 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## OpenCode summaries that reuse the conversation
+
+January 1, 2027 on the 48 GiB M5 Max with macOS 27.3, OpenCode 2.6.6 and the
+live server at `dced40f5`. OpenCode asks for a summary by sending the
+conversation again with an instruction at the end. The server can reuse that
+conversation up to the first token that differs. Two context hooks, the
+[Glimmer hook](muse-glimmer.md#optional-opencode-context-hook) and a separate
+local `quench-context` hook, changed the system prompt for summaries only, so
+the server read the whole conversation again.
+
+**Kept: the same system prompt for every request.** A scripted session read
+seven files and then asked for a summary. It ran once with each version of
+both hooks, and the model's own steps differed a little between runs:
+
+| Model | Hooks | Summary prompt | Reused | First token |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4 35B A3B oQ4, 8-bit prompts | Before | 38,927 | 6,144 | 5.02 s |
+| | After | 38,881 | 38,290 | 0.24 s |
+| Glimmer INT4, 8-bit prompts | Before | 34,006 | 4,460 | 33.88 s |
+| | After | 36,776 | 36,212 | 0.91 s |
+
+- **Same content.** The Glimmer hook left its guide and its notes on repeated
+  searches and reads out of summaries. They now get both. Once a conversation
+  has more than 135,000 characters of reads the hook stops adding read notes.
+  A summary without the newest messages can fall below that limit, so the
+  hook remembers the choice made for the conversation.
+- **Dropped: the summary rule as a message of its own.** `quench-context` adds
+  a rule on what a summary must keep. Sent just before OpenCode's own
+  instruction, it was reused just as well, but Glimmer took it for the user's
+  request and wrote "Summarize the conversation above" as the goal. The rule
+  now stands in the system prompt of every request.
+- **Summaries as good as before.** Two short conversations had an error
+  message, an explanation the user rejected and a later change of goal. They
+  were summarized on Qwen4, Glimmer INT4 and Glimmer Quench4. All 15 finished
+  summaries with the new hooks and all 16 with the old ones quoted the error
+  exactly, kept the rejection and named the latest goal. The test's time limit
+  cut off one more.
+
+**Background summaries cost more than they save here.** By default OpenCode
+writes a summary in the background as a conversation nears its limit
+([how to turn that off](server.md#opencode-summaries)). An unused one still
+costs its tokens, and on a server that runs one request at a time it also
+holds up the conversation. In a recorded Qwen4 session of 445 requests, six
+summary requests read 241,764 of the 793,891 new prompt tokens. None was used
+while it recorded. Apart from the system prompt they matched the conversation
+for 98 to 99% of their text.
+
+A background summary ends before the newest messages. Glimmer can go back only
+about 2,048 tokens, so it reads such a prompt from an early checkpoint even
+with the new hooks. The same session with the new hooks and OpenCode's context
+set to 40,000 tokens, so that it summarized by itself:
+
+| Background summaries | Summary prompt | Reused | First token |
+| --- | ---: | ---: | ---: |
+| On | 18,092 | 8,192 | 11.74 s |
+| Off | 36,706 | 32,203 | 5.28 s |
+
+With them off, OpenCode sent the whole conversation, including a file of about
+4,000 tokens that the server had not read yet. These are single runs, and real
+conversations are longer. On one day of Glimmer Quench4 sessions, before this
+change, six summary prompts of 42,529 to 71,985 tokens reused at most 12,288
+and took 486 s to their first tokens.
+
 ## Planning a catalog with Gemma 4 companions
 
 On December 31, 2026, planning 38 models on the 48 GiB M5 Max took

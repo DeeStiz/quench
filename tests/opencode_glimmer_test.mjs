@@ -53,7 +53,8 @@ for (const c of [
   const before = read(c)
   hooks.compaction(c)
   assert.equal(read(c), before)
-  assert.equal(c.system.length, 1)
+  assert.equal(c.system.length, 2)
+  assert.equal(c.system[1].text, ctx.system[1].text)
 }
 const mismatch = fixture()
 mismatch.messages[1].content[0].input.path = "README.md"
@@ -141,9 +142,7 @@ assert.match(result(repeated,1),/Lines 1-20 are identical/)
 const compact = sample(search(grep(left, right)), search(grep(left, right)),
   readPair(doc, body1), readPair(doc, body2))
 const untouched = structuredClone(compact.messages)
-hooks.compaction(compact)
-assert.deepEqual(compact.messages, untouched)
-const wrongModel = {...compact, model:{...model, id:"other"}}
+const wrongModel = {...structuredClone(compact), model:{...model, id:"other"}}
 hooks.generate(wrongModel)
 assert.deepEqual(wrongModel.messages, untouched)
 const noSource = sample(search(grep(left, right)), readPair(doc, body2))
@@ -197,6 +196,33 @@ const tooLong = read(single)
 hooks.context(single)
 assert.equal(read(single), tooLong)
 
+// A summary request must start with the same text as the conversation it
+// summarizes, or the server reads all of it again. It lacks the newest
+// messages, so a limit the conversation passed may not apply to what is left.
+const talk = (sessionID, ...extra) => ({sessionID, ...sample(search(grep(left, right)),
+  search(grep(right, left)), readPair(doc, body1), readPair(doc, body2), ...extra)})
+const start = c => ({system:c.system, messages:c.messages.slice(0, 8)})
+const long = readPair(doc, "v".repeat(135000))
+for (const [extra, indexed] of [[[], true], [[long], false]]) {
+  const chat = talk("a", ...extra), summary = talk("a")
+  hooks.context(chat)
+  hooks.generate(talk("a"))
+  hooks.compaction(summary)
+  assert.deepEqual(summary, {...summary, ...start(chat)})
+  assert.match(result(summary, 1), /Identical matches/)
+  assert.equal(/are identical/.test(result(summary, 3)), indexed)
+}
+// Only that session is held to it, and only until its next ordinary request.
+for (const id of ["b", "a"]) {
+  const summary = talk(id)
+  hooks.compaction(summary)
+  assert.equal(/are identical/.test(result(summary, 3)), id === "b")
+  hooks.context(talk(id))
+  const later = talk(id)
+  hooks.compaction(later)
+  assert.match(result(later, 3), /are identical/)
+}
+
 // Short results do not push an otherwise safe large-read total over
 // the threshold. Long reads still suppress references at the boundary.
 const catalog = sample(readPair(doc, body1), readPair(doc, body2),
@@ -224,6 +250,11 @@ for (const suffix of ["a", "b"]) {
   stable.generate(fork)
   assert.deepEqual(fork, before)
 }
+const chat = talk("s", long), summary = talk("s")
+stable.context(chat)
+stable.compaction(summary)
+assert.deepEqual(summary, {...summary, ...start(chat)})
+assert.match(result(summary, 3), /are identical/)
 const atRisk = sample(readPair(doc, range(doc, 1, 60)), readPair(doc, body2))
 stable.context(atRisk)
 assert.equal(result(atRisk, 1), body2)

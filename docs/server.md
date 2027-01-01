@@ -443,6 +443,23 @@ including any numeric target. Quench rounds an unsupported effort up to the
 next available level, or uses the highest. A model that always reasons
 rejects attempts to turn thinking off.
 
+### OpenCode summaries
+
+OpenCode summarizes a conversation that gets close to the model's context. By
+default it also writes summaries in the background before that point. Quench
+runs one chat request at a time, so those hold up your own, and OpenCode may
+never use them. Turn them off in `~/.config/opencode/opencode.json`:
+
+```json
+{ "compaction": { "background": false } }
+```
+
+A summary request then starts with the whole conversation if it fits, and
+Quench [reuses it](experiments.md#opencode-summaries-that-reuse-the-conversation).
+If you use a plugin with a `context` hook, it has to make the same changes in
+the `compaction` hook. A different system prompt or an earlier message that
+differs makes Quench read everything after it again.
+
 ### Claude Code
 
 ```bash
