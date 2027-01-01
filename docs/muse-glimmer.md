@@ -23,6 +23,7 @@ snapshots in host memory. Leave prefix reuse enabled.
 On the M5 Max, start with [DFlash-2](#native-dflash-2) at its default row limit,
 the [OpenCode hook](#optional-opencode-context-hook), `--compact-opencode-tools`
 and `--defer-opencode-background`. Leave `reasoning_effort` at `xhigh`.
+Turn off [background summaries](server.md#opencode-summaries) in OpenCode.
 The cap limits the size of a single verification batch. It has no effect
 on the reasoning budget. To check the active Glimmer entry in
 `GET /v1/models`, look for `quench.active` set to true, `quench.draft_mode`
@@ -484,9 +485,10 @@ sampling and callback overhead. Use the step benchmark for kernel costs.
 
 ### Optional OpenCode context hook
 
-For OpenCode 2.6.3, install [the Glimmer hook](../tools/opencode-glimmer/server.js)
+For OpenCode 2.6.3 and 2.6.6, install [the Glimmer hook](../tools/opencode-glimmer/server.js)
 as a local plugin directory and put its path before any older read-trimming plugin
-in `plugins`. It applies only to the Quench provider and the exact Glimmer model ID.
+in `plugins`. It applies only to the Quench provider and the model ID
+`Muse-Glimmer-1.5-30B-INT4`. Other Glimmer files, such as Quench4, are left alone.
 It keeps one copy of identical marked build instructions. For unbounded reads of
 large READMEs and Markdown under docs, it sends a labeled preview and a heading index.
 The full result stays in OpenCode. Ask for an explicit offset or limit to read the
@@ -500,8 +502,13 @@ least 600 identical characters with the same path and line numbers. New and
 changed lines stay visible. The hook counts read characters after previews
 and skips this second read pass at 135,000 characters, where the separate
 `quench-context` hook may discard an earlier result. The index is rebuilt
-per request. Compaction receives the previews without the repeat index.
-Remove the plugin entry to disable this behavior.
+per request. Remove the plugin entry to disable this behavior.
+
+A summary request gets the same guide, previews and notes as the conversation
+it summarizes. If the last ordinary request was too long for the read pass,
+the summary skips it too. Quench can then
+[reuse the conversation](experiments.md#opencode-summaries-that-reuse-the-conversation)
+instead of reading it again.
 
 For branching sessions, start OpenCode with `QUENCH_STABLE_READS=1` to try
 stable previews. This previews eligible unbounded documentation reads from
