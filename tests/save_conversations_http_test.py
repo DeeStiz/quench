@@ -126,6 +126,14 @@ def main():
             check("a second signal stops it at once", status == -signal.SIGTERM and seconds < 2
                   and "stub: closed" not in s.log(), (status, seconds, s.log()))
 
+        # A terminal window that closes: the system and zsh each send a SIGHUP.
+        with Server(binary, glimmer, *cache, save, QUENCH_STUB_CLOSE_MS="500") as s:
+            s.proc.send_signal(signal.SIGHUP)
+            check("closing has begun", wait_for(s, "stub: closing"), s.log())
+            status, _ = stop(s, signal.SIGHUP)
+            check("a second SIGHUP leaves it time", status == -signal.SIGHUP
+                  and "stub: closed" in s.log(), (status, s.log()))
+
         # Another family beside Glimmer keeps its conversations in memory.
         with Server(binary, other, "--alt-model", f"glimmer={glimmer}", *shared, save) as s:
             check("another family's engine saves nothing",

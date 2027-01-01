@@ -607,11 +607,14 @@ static void *save_and_stop(void *context) {
     ql_acquire(&s->lanes, QL_LANE_LLM, 0);
     qd_engine_close(s->engine);
   }
+  signal(number, SIG_DFL);
   kill(getpid(), number);
   return NULL;
 }
 
-// Without the option a signal ends the server at once. With it, a second one does.
+// Without the option a signal ends the server at once. With it, a second SIGTERM
+// or SIGINT does. A second SIGHUP doesn't: when a terminal window closes, zsh
+// repeats the one that the system sends.
 static void watch_for_stop(server *s) {
   pthread_t thread;
   if (pipe(stop_pipe) || fcntl(stop_pipe[0], F_SETFD, FD_CLOEXEC) ||
@@ -622,10 +625,12 @@ static void watch_for_stop(server *s) {
   }
   pthread_detach(thread);
   const int numbers[] = {SIGTERM, SIGINT, SIGHUP};
-  struct sigaction stop = {.sa_handler = on_stop, .sa_flags = SA_RESETHAND | SA_RESTART}, old;
-  for (size_t i = 0; i < sizeof numbers / sizeof *numbers; ++i)
+  for (size_t i = 0; i < sizeof numbers / sizeof *numbers; ++i) {
+    int once = numbers[i] == SIGHUP ? 0 : SA_RESETHAND;
+    struct sigaction stop = {.sa_handler = on_stop, .sa_flags = SA_RESTART | once}, old;
     if (!sigaction(numbers[i], NULL, &old) && old.sa_handler != SIG_IGN)
       sigaction(numbers[i], &stop, NULL);
+  }
 }
 
 static void memory_start(server *s) {
