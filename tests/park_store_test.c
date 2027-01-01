@@ -323,6 +323,17 @@ static void test_records(void) {
   assert(qp_store_put(s, other, c, 1, out, 800, err, sizeof err) == 1);
   assert(qp_store_get(s, ns, b, 4, out, sizeof out, &n) == 0);
   assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1);
+  // Every use counts up. An expired entry goes first, however recent its use.
+  qp_record first, second;
+  uint32_t place = 0;
+  uint64_t clock = qp_store_clock(s);
+  assert(qp_store_next(s, ns, &place, &first) && first.id_count == 3 && first.used == clock);
+  assert(qp_store_put(s, ns, b, 4, out, 800, err, sizeof err) == 1); // takes the place of c
+  assert(qp_store_next(s, ns, &place, &second) && second.id_count == 4 && second.used > clock);
+  qp_store_expire(s, ns, b, 4);
+  assert(qp_store_put(s, other, c, 1, out, 800, err, sizeof err) == 1);
+  assert(qp_store_get(s, ns, b, 4, out, sizeof out, &n) == 0);
+  assert(qp_store_get(s, ns, a, 3, out, sizeof out, &n) == 1);
   // Holding what isn't there holds nothing.
   qp_store_hold(s, ns, b, 4);
   assert(qp_store_drop(s, ns, a, 3) && !qp_store_drop(s, ns, a, 3));

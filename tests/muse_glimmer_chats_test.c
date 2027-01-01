@@ -17,7 +17,7 @@ enum { CAP = 8192, RING = 63, WIN = 32, VOCAB = 9, D = RING + MGDF_BLOCK, COUNT 
 enum { ONE = 1700000, MANY = 40000000 }; // bytes for a single conversation here, and for all of them
 
 static uint16_t kv[COUNT][D * MGDF_KV], scores[VOCAB];
-static uint32_t history[CAP], a[CAP], b[CAP], branch[CAP];
+static uint32_t history[CAP], a[CAP], b[CAP], branch[CAP], edited[CAP];
 static mg15_graph g;
 static mg15_draft draft;
 static mg15_state live;
@@ -269,14 +269,54 @@ static void test_states(void) {
   install(branch, 4000, 4000); // as a up to 2,500
   mg15_park_save_all(p, &live);
   assert(saved() == 2 && has(a, 5000) && has(branch, 4000));
-  // The same up to its last 10 IDs.
-  uint32_t edited[CAP];
-  memcpy(edited, a, sizeof edited);
-  for (uint32_t i = 4990; i < CAP; ++i)
-    edited[i] += 100000;
-  install(edited, 5500, 5500);
+  install(edited, 5500, 5500); // the same up to its last 10 IDs
   mg15_park_save_all(p, &live);
   assert(saved() == 2 && has(edited, 5500) && has(branch, 4000));
+  stop();
+  clear();
+}
+
+// The next prompt lacks the reasoning of a long reply. The rings can't go back
+// that far, so it starts over, and the conversation has two states. The newer one
+// has to stay, whichever is saved first.
+static void test_newer(void) {
+  for (int live_first = 0; live_first < 2; ++live_first) {
+    start(MANY, MANY);
+    install(branch, 4000, 4000); // as a up to 2,500
+    assert(!ask(a, 2510).reused);
+    install(a, 2520, 2520);
+    if (live_first) {
+      mg15_park_save_all(p, &live);
+    } else {
+      assert(!ask(b, 3000).reused);
+      install(b, 3000, 3000);
+      assert(!ask(edited, 100).reused && mg15_park_count(p) == 3);
+      assert(mg15_park_shed(p, QD_SHED_WARN, &(uint64_t){0}) == 2);
+    }
+    assert(saved() == 2 && has(branch, 4000) && has(a, 2520));
+    stop();
+    start(MANY, MANY);
+    assert(ask(a, 2600).reused == 2520);
+    holds(a, 2520, 2520);
+    stop();
+    clear();
+  }
+}
+
+// Disk space for two conversations. The state that one replaces makes room for
+// the new one, not the other conversation, even if that was used less recently.
+static void test_replaced_first(void) {
+  start(MANY, 2 * ONE);
+  install(b, 3000, 3000);
+  mg15_park_save_all(p, &live);
+  install(a, 3000, 3000);
+  mg15_park_save_all(p, &live);
+  install(a, 3500, 3500);
+  mg15_park_save_all(p, &live);
+  assert(saved() == 2 && has(a, 3500) && has(b, 3000));
+  install(branch, 4000, 4000); // another conversation: now b has to go
+  mg15_park_save_all(p, &live);
+  assert(saved() == 2 && has(a, 3500) && has(branch, 4000));
   stop();
   clear();
 }
@@ -390,6 +430,104 @@ static void test_capacity(void) {
   clear();
 }
 
+static uint32_t rnd(uint32_t n) { // 0 to n - 1, the same in every run
+  static uint64_t x = 88172645463325252u;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  return (uint32_t)((x >> 11) % n);
+}
+
+// The device reads ids[from..to).
+static void process(const uint32_t *ids, uint32_t from, uint32_t to) {
+  for (unsigned h = 0; h < 4; ++h)
+    for (uint32_t i = from; i < to; ++i)
+      kv[h][i % rows(h)] = value(h, i, ids[i], 0);
+  memcpy(history + from, ids + from, (to - from) * sizeof *ids);
+  live.valid = to;
+  if (to > live.written)
+    live.written = to;
+}
+
+// Random requests from seven conversations, some with a common beginning, with
+// memory pressure, cancelled prompts and restarts. Every row that a prompt
+// reuses must be its own, and with room on disk no conversation may be lost.
+// What a cancelled prompt leaves may be: if another one begins like it, that
+// one's file replaces it.
+static void test_random(void) {
+  static struct {
+    uint32_t ids[CAP], count, written;
+    int cancelled;
+  } talks[7], *t;
+  static uint32_t ids[CAP];
+  const uint64_t ram[] = {1000, 60000, MANY}; // for none, for a few, for all
+  g.draft = NULL;
+  start(ram[1], MANY);
+  for (int step = 0; step < 800; ++step) {
+    uint32_t n, add = 1 + rnd(600), other = rnd(7);
+    t = &talks[rnd(7)];
+    if (t->count && rnd(40)) {
+      // Goes on near its end: a reply comes back without its reasoning.
+      uint32_t cut = rnd(4) ? rnd(40) : rnd(500);
+      n = t->count > cut ? t->count - cut : 0;
+      memcpy(ids, t->ids, n * sizeof *ids);
+    } else {
+      n = rnd(talks[other].count / 2 + 1);
+      memcpy(ids, talks[other].ids, n * sizeof *ids);
+      t->count = t->written = 0;
+      add = 1 + rnd(4000);
+    }
+    if (n + add + 400 > CAP) {
+      t->count = 0;
+      continue;
+    }
+    while (add--)
+      ids[n++] = rnd(1u << 30);
+
+    uint32_t own = 0; // what its last state offers, if the rings still have it
+    while (own < t->count && own < n - 1 && t->ids[own] == ids[own])
+      ++own;
+    if (t->cancelled || own < 2048 || own - WIN + 1 + RING < t->written)
+      own = 0;
+    mg15_park_pressure(p, !rnd(25));
+    mg15_match m = ask(ids, n);
+    assert(m.reused < n && m.reused <= live.valid && m.reused + 2048 > own);
+    assert(!memcmp(history, ids, m.reused * sizeof *ids));
+    for (unsigned h = 0; h < 4; ++h)
+      for (uint32_t i = h < 2 || m.reused < WIN ? 0 : m.reused - WIN + 1; i < m.reused; ++i)
+        assert(kv[h][i % rows(h)] == value(h, i, ids[i], 0));
+
+    live.valid = m.reused;
+    if (!m.reused)
+      live.written = 0;
+    t->cancelled = 0;
+    while (live.valid < n && !t->cancelled) {
+      process(ids, live.valid, live.valid + 2048 < n ? live.valid + 2048 : n);
+      t->cancelled = live.valid < n && !rnd(10);
+    }
+    if (!t->cancelled) { // a reply, and the rows of drafts past its end
+      uint32_t reply = rnd(300), past = rnd(16);
+      for (uint32_t i = 0; i < reply + past; ++i)
+        ids[n + i] = rnd(1u << 30);
+      process(ids, n, n + reply + past);
+      live.valid = n + reply;
+    }
+    memcpy(t->ids, history, live.valid * sizeof *ids);
+    t->count = live.valid;
+    t->written = live.written;
+    if (!rnd(30))
+      mg15_park_shed(p, rnd(2) ? QD_SHED_WARN : QD_SHED_CRITICAL, &(uint64_t){0});
+    if (!rnd(20)) {
+      mg15_park_save_all(p, &live);
+      stop();
+      start(ram[rnd(3)], MANY);
+    }
+  }
+  stop();
+  clear();
+  g.draft = &draft;
+}
+
 int main(void) {
   g.capacity = CAP;
   g.cfg.layers = 2;
@@ -407,6 +545,7 @@ int main(void) {
     a[i] = 10000 + i;
     b[i] = 30000 + i;
     branch[i] = i < 2500 ? a[i] : 50000 + i;
+    edited[i] = i < 4990 ? a[i] : 70000 + i;
   }
   char dir[] = "build/glimmer-chats-XXXXXX";
   assert(mkdtemp(dir) && realpath(dir, root));
@@ -415,10 +554,13 @@ int main(void) {
   test_pressure();
   test_reopened();
   test_states();
+  test_newer();
+  test_replaced_first();
   test_short();
   test_damaged();
   test_small_store();
   test_capacity();
+  test_random();
   assert(!rmdir(root));
   puts("Glimmer conversations on disk: off by default, saved, restored and replaced as expected");
   return 0;

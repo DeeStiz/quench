@@ -800,11 +800,13 @@ int qp_store_next(const qp_store *s, const uint8_t ns_hash[32], uint32_t *at,
     const qp_entry *e = &s->entries[(*at)++];
     if (memcmp(e->ns_hash, ns_hash, 32))
       continue;
-    *out = (qp_record){e->ids, e->id_count, e->tag};
+    *out = (qp_record){e->ids, e->id_count, e->tag, e->tick};
     return 1;
   }
   return 0;
 }
+
+uint64_t qp_store_clock(const qp_store *s) { return s->tick; }
 
 void qp_store_hold(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                    uint32_t id_count) {
@@ -818,6 +820,15 @@ void qp_store_hold(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
   idx = find_entry(s, s->held);
   if (idx >= 0)
     s->held_bytes = s->entries[idx].file_bytes;
+}
+
+void qp_store_expire(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                     uint32_t id_count) {
+  uint8_t key[32];
+  key_hash(ns_hash, ids, id_count, key);
+  int idx = find_entry(s, key);
+  if (idx >= 0)
+    s->entries[idx].tick = 0;
 }
 
 int qp_store_drop(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,

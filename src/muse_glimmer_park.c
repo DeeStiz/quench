@@ -16,6 +16,7 @@ typedef enum { MG_CHAT, MG_PREFIX, MG_SHALLOW } snapshot_kind;
 typedef struct {
   mg15_state state;
   uint64_t bytes;
+  uint64_t clock; // the disk store's (qp_store_clock), when this was the live state
   snapshot_kind type;
 } snapshot;
 
@@ -62,7 +63,6 @@ void mg15_park_pressure(mg15_park *p, int elevated) {
     discard(p, 0);
 }
 
-// slots[] is oldest first; remove from the highest index down.
 uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed) {
   uint32_t n = p ? p->count : 0, k = n;
   uint64_t before = p ? p->bytes : 0;
@@ -77,9 +77,12 @@ uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed) {
     k = qd_shed_select(level, list, n, drop);
     for (uint32_t j = 0; j < k; ++j)
       gone[drop[j]] = 1;
-    for (uint32_t i = n; i-- > 0;)
+    // Oldest first, as slots[] is, so that they have the same order on disk.
+    for (uint32_t i = 0, at = 0; i < n; ++i)
       if (gone[i])
-        discard(p, i);
+        discard(p, at);
+      else
+        ++at;
   }
   if (freed)
     *freed = before - (p ? p->bytes : 0);
@@ -255,13 +258,29 @@ static double seconds(void) {
   return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-static void save_spans(const mg15_park *p, const mg15_state *s, const qp_span *spans,
-                       size_t count) {
+// Whether a record has an earlier state of the conversation s, which was live at
+// `clock`: one that s continues, or branches from as far back as its rings reach.
+// A record saved or used since then is no earlier state, whatever it holds.
+static int is_earlier(const mg15_park *p, const qp_record *r, const mg15_state *s,
+                      uint64_t clock) {
+  mg15_state old = recorded(r);
+  return r->used <= clock && match(&old, s->history, s->valid, mg15_ring_slots(p->g),
+                                   p->g->cfg.sliding_window).reused;
+}
+
+// Save s, which was live at `clock`, in place of its earlier states.
+static void save_spans(const mg15_park *p, const mg15_state *s, uint64_t clock,
+                       const qp_span *spans, size_t count) {
   qp_store *store = p->disk->store;
   const uint8_t *key = p->disk->chat_key;
   double start = seconds(), mib = 0.0;
   for (size_t i = 0; i < count; ++i)
     mib += (double)spans[i].bytes / (1 << 20);
+  // If the store is full, they make room, not another conversation.
+  qp_record r;
+  for (uint32_t at = 0; qp_store_next(store, key, &at, &r);)
+    if (is_earlier(p, &r, s, clock))
+      qp_store_expire(store, key, r.ids, r.id_count);
   char error[160] = "";
   int rc = qp_store_put_spans(store, key, s->history, s->valid, s->written, spans, count,
                               error, sizeof error);
@@ -272,17 +291,9 @@ static void save_spans(const mg15_park *p, const mg15_state *s, const qp_span *s
   }
   fprintf(stderr, "Glimmer conversation of %u tokens (%.0f MiB) saved in %.2f s\n", s->valid, mib,
           seconds() - start);
-  // Earlier states of the same conversation would only take up space.
-  uint32_t slots = mg15_ring_slots(p->g);
-  qp_record r;
-  for (uint32_t at = 0; qp_store_next(store, key, &at, &r);) {
-    mg15_state old = recorded(&r);
-    int same = old.valid == s->valid &&
-               !memcmp(old.history, s->history, s->valid * sizeof *s->history);
-    if (!same && match(&old, s->history, s->valid, slots, p->g->cfg.sliding_window).reused &&
-        qp_store_drop(store, key, r.ids, r.id_count))
+  for (uint32_t at = 0; qp_store_next(store, key, &at, &r);)
+    if (is_earlier(p, &r, s, clock) && qp_store_drop(store, key, r.ids, r.id_count))
       at = 0; // dropping one moves the others
-  }
 }
 
 static void save_live(const mg15_park *p, const mg15_state *live) {
@@ -292,7 +303,7 @@ static void save_live(const mg15_park *p, const mg15_state *live) {
   size_t count;
   qp_span *spans = device_spans(p, live, &written, &count);
   if (spans)
-    save_spans(p, live, spans, count);
+    save_spans(p, live, qp_store_clock(p->disk->store), spans, count);
   free(spans);
 }
 
@@ -302,7 +313,7 @@ static void discard(mg15_park *p, uint32_t index) {
   if (p->disk && s.type == MG_CHAT && s.state.valid >= MIN_SAVED) {
     size_t skip = s.state.valid * sizeof(uint32_t) +
                   (s.state.saved_count ? p->g->cfg.vocab * sizeof(uint16_t) : 0u);
-    save_spans(p, &s.state,
+    save_spans(p, &s.state, s.clock,
                (qp_span[]){{&s.state.written, sizeof s.state.written},
                            {(uint8_t *)s.state.history + skip, (size_t)s.bytes - skip}},
                2);
@@ -415,6 +426,8 @@ static snapshot *save(mg15_park *p, mg15_state *live, snapshot_kind type) {
     discard(p, i < p->count ? i : 0u);
   }
   snapshot slot = {.state = *live, .bytes = bytes, .type = type};
+  if (p->disk)
+    slot.clock = qp_store_clock(p->disk->store);
   slot.state.history = malloc((size_t)bytes);
   slot.state.saved_logits = NULL;
   if (!slot.state.history)

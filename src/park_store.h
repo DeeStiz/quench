@@ -80,11 +80,16 @@ int qp_store_put_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *i
 int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                        uint32_t id_count, const qp_span *spans, size_t span_count);
 
-// The IDs belong to the store and last until their entry is dropped.
+// The IDs belong to the store and last until their entry is dropped. used is when
+// the entry was stored or last used, on the clock of qp_store_clock.
 typedef struct {
   const uint32_t *ids;
   uint32_t id_count, tag;
+  uint64_t used;
 } qp_record;
+
+// A count of uses: whatever is stored or used from now on gets a higher one.
+uint64_t qp_store_clock(const qp_store *s);
 
 // Walks the entries of ns_hash from *at = 0. Returns 0 after the last one.
 int qp_store_next(const qp_store *s, const uint8_t ns_hash[32], uint32_t *at,
@@ -94,6 +99,9 @@ int qp_store_next(const qp_store *s, const uint8_t ns_hash[32], uint32_t *at,
 // skipped. NULL IDs hold nothing.
 void qp_store_hold(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                    uint32_t id_count);
+// Makes an entry the first to go when a put needs room.
+void qp_store_expire(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                     uint32_t id_count);
 // Deletes an entry. Returns 1 if it was there and not held.
 int qp_store_drop(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                   uint32_t id_count);
