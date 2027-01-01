@@ -34,6 +34,9 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
                             ? m->vision.ops->capabilities : 0;
   flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |
           (flags & media_caps);
+  // Only where this Mac's GPU can run the 8-bit prompt kernels.
+  if (!s->hardware_known || !qd_int8_prefill(QD_PREFILL_INT8, &s->hardware, NULL, 0))
+    flags &= ~QD_CAP_INT8_PREFILL;
   // Match the tokenizer even for a renamed, text-only Dust checkpoint.
   // Its fixed single-turn protocol cannot handle a coding agent's conversations.
   if (m->arch == QD_ARCH_QWEN35) {

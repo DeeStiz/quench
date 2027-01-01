@@ -396,6 +396,26 @@ def gemma_drafts(base):
         assert "dflash_max_rows" not in listed["gguf-alone"], listed["gguf-alone"]
 
 
+def prompt_precision(base):
+    """int8_prefill is listed only where the GPU has the integer units it needs."""
+    primary = base / "primary"
+    checkpoint(primary)
+    flags = []
+    for family in ("qwen4", "muse_glimmer"):
+        (base / family).mkdir()
+        write_tokenizer(base / family, family)
+        flags += ["--alt-model", f"{family}={base / family}"]
+    hardware = json.loads(subprocess.run([mp.RUNNER, primary, "--plan"], capture_output=True,
+                                         text=True).stdout)["hardware"]
+    for family in (hardware["apple_family"], 9, 7):
+        with Server(mp.RUNNER, primary, *flags, QUENCH_GPU_FAMILY=str(family)) as server:
+            listed = {m["id"]: m["quench"]["capabilities"] for m in server.get("/v1/models")[1]["data"]}
+        able = min(family, hardware["apple_family"]) >= 10
+        assert "int8_prefill" not in listed["stub"], listed
+        for name in ("qwen4", "muse_glimmer"):
+            assert ("int8_prefill" in listed[name]) == able, (family, name, listed[name])
+
+
 def thinking(base):
     """The options of models that aren't open, and what a chat does with an effort."""
     primary = base / "primary"
@@ -447,6 +467,8 @@ if __name__ == "__main__":
         thinking(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         nemo_heads(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        prompt_precision(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         gemma_drafts(Path(tmp).resolve())
     print("Directory discovery, OpenCode catalog, queue and model switches passed")

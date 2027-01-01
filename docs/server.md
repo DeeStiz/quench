@@ -274,7 +274,7 @@ curl -fsS http://127.0.0.1:8090/health
 curl -fsS http://127.0.0.1:8090/v1/models
 ```
 
-In [the catalog implementation](../src/server_catalog_http.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap reports its family's limit (16 for Muse Glimmer and LFM3, 8 for the others) until it loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](server-lanes.md#qwen4-behaviour-and-limits).
+In [the catalog implementation](../src/server_catalog_http.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features, with media inputs filtered by connector availability and `int8_prefill` by this Mac's GPU. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap reports its family's limit (16 for Muse Glimmer and LFM3, 8 for the others) until it loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](server-lanes.md#qwen4-behaviour-and-limits).
 
 
 > Companion documents: [chat & adapter API](server-api.md) · [embeddings, image input and Qwen4 limits](server-lanes.md).
