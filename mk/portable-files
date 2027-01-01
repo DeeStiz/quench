@@ -667,6 +667,7 @@ src/server_progress.c
 tests/server_stub_engine.c
 tests/server_stub_engine.h
 tests/gguf_writer.h
+tests/file_cache.h
 tests/apple_headers/libproc.h
 tests/apple_headers/mach/mach.h
 src/decoder.c

@@ -311,7 +311,7 @@ static void discard(mg15_park *p, uint32_t index) {
 }
 
 // Read a record into the device's caches. Returns 1, 0 if it was missing or
-// damaged and is now deleted, or -1 if there is no memory for its caches.
+// damaged and is now deleted, or -1 if there is no memory for it.
 static int load(const mg15_park *p, const qp_record *r, mg15_state *live) {
   qp_store *store = p->disk->store;
   const uint8_t *key = p->disk->chat_key;
@@ -324,10 +324,11 @@ static int load(const mg15_park *p, const qp_record *r, mg15_state *live) {
   qp_span *spans = mg15_reserve(p->g, s.valid) ? NULL : device_spans(p, &s, &written, &count);
   if (!spans)
     return -1;
-  int ok = qp_store_get_spans(store, key, live->history, s.valid, spans, count) == 1 &&
-           written == s.written;
+  int got = qp_store_get_spans(store, key, live->history, s.valid, spans, count);
   free(spans);
-  if (!ok) {
+  if (got < 0)
+    return -1;
+  if (!got || written != s.written) {
     qp_store_drop(store, key, live->history, s.valid);
     return 0;
   }

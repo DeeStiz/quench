@@ -58,7 +58,8 @@ int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
 // namespace, token IDs, and SHA-256 over the payload. Corrupt files are
 // unlinked and counted in stats.corruptions.
 // Returns 1 on hit (*out_len set; if payload_len > out_cap returns 0 with
-// *out_len set to required bytes), 0 on miss, -1 on I/O error.
+// *out_len set to required bytes), 0 on miss, -1 on a wrong argument or too
+// little memory.
 int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
                  uint32_t id_count, void *out_buf, size_t out_cap,
                  size_t *out_len);

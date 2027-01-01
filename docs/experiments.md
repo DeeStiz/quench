@@ -29,6 +29,10 @@ everything in memory, and times a long conversation across a restart.
   use. Saving each would have written about 6.9 GiB in all.
 - **Off by default** because the files hold prompts, replies and tool results
   unencrypted. Whoever turns it on has to make sure the disk is encrypted.
+- **No second copy in memory.** Reading a 1 GiB file back left 1,008 MiB of it in
+  macOS's file cache at first, as the disk prompt cache always had. The store now
+  reads [whole pages](memory-planning.md#copied-weights-stay-out-of-the-file-cache),
+  which leaves nothing there and takes as long: 0.44 s with the SHA-256 check.
 - **A cancelled prompt keeps its conversation** with the option. Without it, as
   before, the engine forgets what a cancelled prompt had continued. A server that
   stops ends its request the same way, so there would have been nothing to save.

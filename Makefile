@@ -15,7 +15,7 @@ route-quench:
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/repo_hygiene_test.py)
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/manifest_lint_test.py)
 	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/file_cache_lint_test.py)
-	$(if $(filter portable-test,$(requested)),@quench-build make weight-read-test)
+	$(if $(filter portable-test,$(requested)),@quench-build make weight-read-test park-store-test)
 	@quench-build make
 else
 

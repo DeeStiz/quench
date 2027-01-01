@@ -310,6 +310,45 @@ static int read_all_fd(int fd, void *buf, size_t len) {
   return 0;
 }
 
+// Reads a file from its start, past the file cache. That takes whole pages: any
+// other read leaves most of the file in the cache despite F_NOCACHE, and a long
+// conversation would take its gigabyte twice.
+enum { QPK_WINDOW = 8 << 20 };
+
+typedef struct {
+  int fd;
+  void *window;    // page aligned
+  size_t at, held; // the next byte in it, and where its bytes end
+} qp_reader;
+
+static int fill_window(qp_reader *r) {
+  r->at = r->held = 0;
+  while (r->held < QPK_WINDOW) {
+    ssize_t n = read(r->fd, (char *)r->window + r->held, QPK_WINDOW - r->held);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0)
+      return -1;
+    if (!n)
+      break;
+    r->held += (size_t)n;
+  }
+  return r->held ? 0 : -1;
+}
+
+static int take(qp_reader *r, void *out, size_t len) {
+  for (char *p = out; len;) {
+    if (r->at == r->held && fill_window(r))
+      return -1;
+    size_t n = r->held - r->at < len ? r->held - r->at : len;
+    memcpy(p, (const char *)r->window + r->at, n);
+    r->at += n;
+    p += n;
+    len -= n;
+  }
+  return 0;
+}
+
 static int find_entry(const qp_store *s, const uint8_t key[32]) {
   for (uint32_t i = 0; i < s->count; ++i)
     if (!memcmp(s->entries[i].key, key, 32))
@@ -532,15 +571,16 @@ static int spans_bytes(const qp_span *spans, size_t count, uint64_t *total) {
   return 0;
 }
 
-// Move the payload between the file and the spans, and digest it on the way.
-static int transfer(int fd, const qp_span *spans, size_t count, int to_file, uint8_t digest[32]) {
+// Write the payload to fd or, given a reader, read it, and digest it on the way.
+static int transfer(int fd, qp_reader *from, const qp_span *spans, size_t count,
+                    uint8_t digest[32]) {
   qp_digest c;
   digest_init(&c);
   for (size_t i = 0; i < count; ++i)
     for (size_t at = 0, n; at < spans[i].bytes; at += n) {
       char *p = (char *)spans[i].data + at;
       n = piece_at(at, spans[i].bytes);
-      if (to_file ? write_all_fd(fd, p, n) : read_all_fd(fd, p, n))
+      if (from ? take(from, p, n) : write_all_fd(fd, p, n))
         return -1;
       digest_piece(&c, p, n);
     }
@@ -627,7 +667,7 @@ int qp_store_put_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *i
   if (!rc && id_count)
     rc = write_all_fd(fd, raw_ids, (size_t)id_bytes);
   if (!rc)
-    rc = transfer(fd, spans, span_count, 1, hdr + 56);
+    rc = transfer(fd, NULL, spans, span_count, hdr + 56);
   // The digest is known only now. Until the rename nobody reads the file.
   if (!rc)
     rc = pwrite(fd, hdr + 56, 32, 56) == 32 ? 0 : -1;
@@ -693,9 +733,14 @@ int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *i
     return 0;
   }
   set_nocache(fd);
+  qp_reader r = {.fd = fd};
+  if (posix_memalign(&r.window, (size_t)getpagesize(), QPK_WINDOW)) {
+    close(fd);
+    return -1;
+  }
   uint8_t hdr[QPK_HEADER_BYTES];
   uint64_t id_bytes = (uint64_t)id_count * 4u;
-  int bad = read_all_fd(fd, hdr, sizeof hdr) ||
+  int bad = take(&r, hdr, sizeof hdr) ||
             memcmp(hdr, QPK_MAGIC, 4) != 0 ||
             get_le32(hdr + 4) != QPK_VERSION ||
             memcmp(hdr + 8, ns_hash, 32) != 0 ||
@@ -704,7 +749,7 @@ int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *i
             get_le64(hdr + 48) != e->payload_len;
   if (!bad && id_count) {
     uint8_t *raw_ids = malloc((size_t)id_bytes);
-    if (!raw_ids || read_all_fd(fd, raw_ids, (size_t)id_bytes)) {
+    if (!raw_ids || take(&r, raw_ids, (size_t)id_bytes)) {
       bad = 1;
     } else {
       for (uint32_t i = 0; i < id_count; ++i)
@@ -717,7 +762,8 @@ int qp_store_get_spans(qp_store *s, const uint8_t ns_hash[32], const uint32_t *i
   }
   uint8_t digest[32];
   if (!bad)
-    bad = transfer(fd, spans, span_count, 0, digest) || memcmp(digest, hdr + 56, 32) != 0;
+    bad = transfer(fd, &r, spans, span_count, digest) || memcmp(digest, hdr + 56, 32) != 0;
+  free(r.window);
   close(fd);
   if (bad) {
     drop_entry_at(s, (uint32_t)idx, 1);
