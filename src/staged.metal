@@ -23,7 +23,11 @@ typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
 
 // Padding each 64-value weight row keeps the two buffers' rows apart.
+#ifdef QD_LINEAR_TILES
+constant uint STRIDE = 64, TILE = 64 * STRIDE;
+#else
 constant uint STRIDE = 72, TILE = 64 * STRIDE;
+#endif
 
 // One thread holds a 2x4 patch of each 16x16 fragment: rows y and y + 8,
 // columns x to x + 3.
@@ -376,6 +380,46 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
 }
 #endif
 
+#ifdef QD_LINEAR_TILES
+// Layout-independent MPP helpers: stage 64-input tiles of X and W in
+// threadgroup memory and consume them via tensor_inline + matmul2d +
+// get_multidimensional_index(). Zero opaque lane assumptions (Apple10/11+ safe).
+template <uint BITS, uint N_TILE, typename TABLE>
+inline void linear_stage_weights(device const FileWord *codes,
+                                 device const TABLE *scales,
+                                 device const TABLE *biases,
+                                 threadgroup B *w_tile, uint k, uint n,
+                                 uint group, uint first, uint col, uint expert,
+                                 uint tid, uint threads) {
+  for (uint s = tid; s < N_TILE * 4u; s += threads) {
+    uint ch = s >> 2, off = (s & 3u) * 16u;
+    uint idx = (expert * n + col + ch) * k + first + off;
+    Slice<BITS> sl = fetch_slice<BITS>(codes, scales, biases, idx, group);
+    threadgroup B *dst = w_tile + ch * 64u + off;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16u; ++i)
+      dst[i] = B(sl.weight(i));
+  }
+}
+
+template <uint ROWS, typename ROW_SRC>
+inline void linear_stage_inputs(device const B *x, ROW_SRC src,
+                                threadgroup B *x_tile, uint k, uint first,
+                                uint row, uint limit, uint last_row, uint tid,
+                                uint threads) {
+  for (uint s = tid; s < ROWS * 8u; s += threads) {
+    uint r = s >> 3, off = (s & 7u) * 8u;
+    threadgroup B8 *dst = (threadgroup B8 *)(x_tile + r * 64u + off);
+    if (r < limit) {
+      uint in_r = min(src.input(row + r), last_row);
+      *dst = *(device const B8 *)(x + ulong(in_r) * k + first + off);
+    } else {
+      *dst = B8(B(0));
+    }
+  }
+}
+#endif
+
 // p: inputs, outputs, rows, power-of-two affine group size, expert-grouped,
 // K partitions. Shift the code offset to select its scale and bias.
 // A grouped dispatch takes a run of up to 64 rows owned by one expert;
@@ -407,7 +451,64 @@ inline void staged(device const B *x, device const FileWord *codes,
     limit = min(ROWS, m - row);
   }
 
-#ifdef QD_MMA_TILES
+#ifdef QD_LINEAR_TILES
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
+  constexpr uint SGS = ROWS / 16u;
+  constexpr uint THREADS = SGS * 32u;
+  uint tid = sg * 32u + lane;
+  threadgroup B *w_tile = weights;
+  threadgroup B *x_tile = weights + TILE;
+  using t_a = tensor<threadgroup B, extents<int, 64, ROWS>, tensor_inline>;
+  using t_b = tensor<threadgroup B, extents<int, 64, 64>, tensor_inline>;
+  t_a ta(x_tile, extents<int, 64, ROWS>());
+  t_b tb(w_tile, extents<int, 64, 64>());
+  constexpr auto spec = matmul2d_descriptor(
+      ROWS, 64, 64, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroups<SGS>> op;
+  auto acc = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+  auto acc_u = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      acc[i] = 0.f;
+      if constexpr (GLU)
+        acc_u[i] = 0.f;
+    }
+  FirstRows src{m};
+  for (uint first = begin; first < end; first += 64u) {
+    linear_stage_inputs<ROWS>(x, src, x_tile, k, first, row, limit, m - 1u, tid, THREADS);
+    linear_stage_weights<BITS, 64u>(codes, scales, biases, w_tile, k, n, group,
+                                    first, col, expert, tid, THREADS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (GLU) {
+      linear_stage_weights<BITS, 64u>(up_codes, up_scales, up_biases, w_tile, k, n,
+                                      group, first, col, expert, tid, THREADS);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      op.run(ta, tb, acc_u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      auto xy = acc.get_multidimensional_index(i);
+      uint r_off = uint(xy[1]), c_off = uint(xy[0]);
+      if (r_off >= real_limit || row + r_off >= m)
+        continue;
+      ulong index = ulong(row + r_off) * n + col + c_off;
+      if constexpr (GLU) {
+        B a = B(acc[i]), u = B(acc_u[i]);
+        ((device B *)out)[index] = B(a * gate_probability(a)) * u;
+      } else if (parts == 1u) {
+        ((device B *)out)[index] = B(acc[i]);
+      } else {
+        ((device float *)out)[g.z * ulong(m) * n + index] = acc[i];
+      }
+    }
+#elif defined(QD_MMA_TILES)
   // Each SIMD group takes 16 channels of 64 rows. Skip trailing 8-row padding
   // blocks marked by trim8 in the run entry.
   uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
@@ -470,6 +571,21 @@ inline void staged(device const B *x, device const FileWord *codes,
 #endif
 }
 
+#ifdef QD_LINEAR_TILES
+#define STAGED_KERNEL(NAME, BITS, ROWS)                                        \
+  kernel void NAME(device const B *x, device const FileWord *codes,            \
+                   device const FileBF16 *scales,                              \
+                   device const FileBF16 *biases,                              \
+                   device void *out, device const uint *owner,                 \
+                   device const uint *runs, constant uint *p [[buffer(15)]],   \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup B weights[(ROWS == 128 ? 3 : 2) * TILE];                       \
+    staged<BITS, ROWS>(x, codes, scales, biases, out, owner, runs, p, weights, \
+                       g, sg, lane);                                           \
+  }
+#else
 #define STAGED_KERNEL(NAME, BITS, ROWS)                                              \
   kernel void NAME(device const B *x, device const FileWord *codes,            \
                    device const FileBF16 *scales,                              \
@@ -483,6 +599,7 @@ inline void staged(device const B *x, device const FileWord *codes,
     staged<BITS, ROWS>(x, codes, scales, biases, out, owner, runs, p, weights, g,    \
                  sg, lane);                                                    \
   }
+#endif
 STAGED_KERNEL(affine_staged_q3, 3, 64)
 STAGED_KERNEL(affine_staged_q4, 4, 64)
 STAGED_KERNEL(affine_staged_q8, 8, 64)
@@ -513,7 +630,56 @@ inline void staged_rows(device const B *x, device const FileWord *codes,
                         device const TABLE *up_biases = nullptr) {
   [[maybe_unused]] uint k = p[0], n = p[1], m = p[2], group = p[3];
   uint col = g.x * 64, row = g.y * 64, limit = min(64u, m - row);
-#ifdef QD_MMA_TILES
+#ifdef QD_LINEAR_TILES
+  uint tid = sg * 32u + lane;
+  threadgroup B *w_tile = weights;
+  threadgroup B *x_tile = weights + TILE;
+  using t_a = tensor<threadgroup B, extents<int, 64, 64>, tensor_inline>;
+  using t_b = tensor<threadgroup B, extents<int, 64, 64>, tensor_inline>;
+  t_a ta(x_tile, extents<int, 64, 64>());
+  t_b tb(w_tile, extents<int, 64, 64>());
+  constexpr auto spec = matmul2d_descriptor(
+      64, 64, 64, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto acc = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+  auto acc_u = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      acc[i] = 0.f;
+      if constexpr (ACTIVATION != LINEAR)
+        acc_u[i] = 0.f;
+    }
+  FirstRows src{m};
+  for (uint first = 0; first < k; first += 64u) {
+    linear_stage_inputs<64u>(x, src, x_tile, k, first, row, limit, m - 1u, tid, 128u);
+    linear_stage_weights<BITS, 64u>(codes, scales, biases, w_tile, k, n, group,
+                                    first, col, 0u, tid, 128u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(ta, tb, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (ACTIVATION != LINEAR) {
+      linear_stage_weights<BITS, 64u>(up_codes, up_scales, up_biases, w_tile, k, n,
+                                      group, first, col, 0u, tid, 128u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      op.run(ta, tb, acc_u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      auto xy = acc.get_multidimensional_index(i);
+      uint r_off = uint(xy[1]), c_off = uint(xy[0]);
+      if (r_off >= limit || row + r_off >= m)
+        continue;
+      B value = B(acc[i]);
+      if constexpr (ACTIVATION != LINEAR)
+        value = activate<ACTIVATION>(value, B(acc_u[i]), float2(1));
+      y[ulong(row + r_off) * p[4] + p[5] + col + c_off] = value;
+    }
+#elif defined(QD_MMA_TILES)
   col += sg * 16;
   y += p[5];
   Affine<BITS, TABLE> w = {codes, scales, biases}, up = {up_codes, up_scales, up_biases};
@@ -1228,7 +1394,61 @@ kernel void affine_staged_glu_dual32(
     if (p[5])
       scale = float2(((device const float *)gate_scales)[expert],
                      ((device const float *)up_scales)[expert]);
-#ifdef QD_MMA_TILES
+#ifdef QD_LINEAR_TILES
+  uint real_limit = limit;
+  if (!DENSE && p[4]) {
+    uint used = (limit + 7) / 8;
+    used = trim8 < used ? used - trim8 : 1u;
+    while (used > 1 && !(source[row + used * 8 - 9] | source[row + used * 8 - 8]))
+      --used;
+    real_limit = used * 8u;
+    if (real_limit > limit)
+      real_limit = limit;
+  }
+  threadgroup B x_tile[64u * 64u];
+  threadgroup B w_tile[32u * 64u];
+  uint tid = sg * 32u + lane;
+  using t_a = tensor<threadgroup B, extents<int, 64, 64>, tensor_inline>;
+  using t_b = tensor<threadgroup B, extents<int, 64, 32>, tensor_inline>;
+  t_a ta(x_tile, extents<int, 64, 64>());
+  t_b tb(w_tile, extents<int, 64, 32>());
+  constexpr auto spec = matmul2d_descriptor(
+      64, 32, 64, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto acc_g = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+  auto acc_u = op.template get_destination_cooperative_tensor<t_a, t_b, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc_g.get_capacity(); ++i)
+    if (acc_g.is_valid_element(i)) {
+      acc_g[i] = 0.f;
+      acc_u[i] = 0.f;
+    }
+  MappedRows<DENSE> src{source};
+  for (uint first = 0; first < k; first += 64u) {
+    linear_stage_inputs<64u>(x, src, x_tile, k, first, row, limit, 0xffffffffu, tid, 128u);
+    linear_stage_weights<GATE, 32u>(gate, gate_scales, gate_biases, w_tile, k, n,
+                                    group, first, col, expert, tid, 128u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(ta, tb, acc_g);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    linear_stage_weights<UP, 32u>(up, up_scales, up_biases, w_tile, k, n,
+                                  group, first, col, expert, tid, 128u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    op.run(ta, tb, acc_u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc_g.get_capacity(); ++i)
+    if (acc_g.is_valid_element(i)) {
+      auto xy = acc_g.get_multidimensional_index(i);
+      uint r_off = uint(xy[1]), c_off = uint(xy[0]);
+      if (r_off >= real_limit)
+        continue;
+      out[ulong(row + r_off) * n + col + c_off] =
+          activate<ACTIVATION>(B(acc_g[i]), B(acc_u[i]), scale);
+    }
+#elif defined(QD_MMA_TILES)
   // Skip trailing 8-row padding blocks marked by trim8, then fall back to
   // checking zero-padded source rows for callers that leave trim8 unset.
   uint used = (limit + 7) / 8;

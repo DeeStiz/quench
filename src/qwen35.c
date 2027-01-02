@@ -31,6 +31,7 @@
 #include "expert_store.h"
 #include "graph_cache.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "logit_sampler.h"
 #include "model_plan.h"
 #include "moe_experts.h"
@@ -1879,6 +1880,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   int probed = !qd_hardware_probe(&hw);
   e->f.gpu_cores = hw.gpu_cores;
   e->f.matrix_prefill = matrix_prefill(ace, &hw, probed, session, metallib);
+  e->f.int8_prefill =
+      !e->f.c.exl3 && qd_int8_prefill((qd_prefill)options->prefill, &hw, NULL, 0);
   e->f.step = q35_forward_steps(&e->f);
   e->f.fused_qkvz = e->m.fused_qkvz;
   e->f.fused_ba = e->m.fused_ba;
@@ -1906,10 +1909,11 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   if (!st && disk &&
       qd_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
                        e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                       e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
+                       e->f.matrix_prefill | (e->f.int8_prefill << 1),
+                       e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
-  if (!st && (qd_ops_register() || qd_step_register() ||
+  if (!st && (qd_ops_register() || qd_step_register() || qd_int8_register() ||
               (e->f.c.experts && qd_expert_register()) || (drafting && mg15_ops_register())))
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
@@ -1940,7 +1944,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     uint8_t check[32];
     if (qd_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
                          e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                         e->f.matrix_prefill, e->options.capacity, e->options.chunk, check) ||
+                         e->f.matrix_prefill | (e->f.int8_prefill << 1),
+                         e->options.capacity, e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable Qwen3.5 prefix cache");
       q35_close((qd_adapter *)e);
@@ -1965,8 +1970,11 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     const char *const *kernels = qd_ops_kernels(&n);
     uint32_t np;
     const char *const *prefill = qd_prefill_kernels(&np);
+    uint32_t ni = 0;
+    const char *const *int8_k = qd_int8_kernels(&ni);
     if (stage_compile_pipelines(kernels, n) ||
-        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) || compile_packed(e) ||
+        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) ||
+        (e->f.int8_prefill && stage_compile_pipelines(int8_k, ni)) || compile_packed(e) ||
         compile_steps(e) || stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile Qwen3.5 pipelines");
       q35_close((qd_adapter *)e);
@@ -2015,6 +2023,10 @@ static const char *q35_draft_mode(const qd_adapter *a) {
   return e->draft_ck ? "dflash2" : e->copier.gram ? "copy" : "plain";
 }
 
+static const char *q35_prefill(const qd_adapter *a) {
+  return ((const q35_engine *)a)->f.int8_prefill ? "int8" : "bf16";
+}
+
 static uint32_t q35_shed(qd_adapter *a, int level, uint64_t *freed) {
   return qd_park_shed(&((q35_engine *)a)->park, level, freed);
 }
@@ -2030,6 +2042,7 @@ const qd_adapter_ops qd_qwen35_adapter_ops = {
     .warm = q35_warm,
     .error = q35_error,
     .draft_mode = q35_draft_mode,
+    .prefill = q35_prefill,
     .set_head = q35_set_head,
     .set_taps = q35_set_taps,
     .tap = q35_tap,

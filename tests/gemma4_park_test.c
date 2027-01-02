@@ -228,6 +228,23 @@ static void check(uint32_t shared) {
   gemma4_park_close(disk_b);
   rm_store(tmpl, "gemma4-v1");
 
+  // INT8 prefill changes the disk cache namespace key.
+  char mtmpl[] = "/tmp/quench_g4_model_XXXXXX";
+  assert(mkdtemp(mtmpl) != NULL);
+  char shard[512], lib[512];
+  snprintf(shard, sizeof shard, "%s/model.safetensors", mtmpl);
+  snprintf(lib, sizeof lib, "%s/stages.metallib", mtmpl);
+  FILE *fp = fopen(shard, "wb");
+  assert(fp && fputs("g4", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(lib, "wb");
+  assert(fp && fputs("lib", fp) >= 0 && fclose(fp) == 0);
+  uint8_t k_bf16[32], k_bf16_compat[32], k_int8[32];
+  assert(!gemma4_park_disk_key(mtmpl, lib, 4096, 512, k_bf16_compat));
+  assert(!gemma4_park_disk_key_mode(mtmpl, lib, 0, 4096, 512, k_bf16));
+  assert(!gemma4_park_disk_key_mode(mtmpl, lib, 1, 4096, 512, k_int8));
+  assert(!memcmp(k_bf16, k_bf16_compat, 32) && memcmp(k_bf16, k_int8, 32) != 0);
+  assert(!unlink(shard) && !unlink(lib) && !rmdir(mtmpl));
+
   for (int i = 0; i < 4; ++i)
     free(mock_bufs[i]);
 }

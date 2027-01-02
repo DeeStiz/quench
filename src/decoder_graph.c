@@ -1,6 +1,7 @@
 // Forward graph of the shared decoder. See decoder_graph.h.
 #include "decoder_graph.h"
 #include "exl3.h"
+#include "int8_prefill.h"
 #include "muse_glimmer_graph.h"
 
 #include <math.h>
@@ -53,7 +54,7 @@ enum { CHUNK_ROWS = 16 };
 
 int qd_decoder_register(void) {
   return qd_ops_register() || qd_step_register() || mg15_ops_register() || qd_affine_register() ||
-         qd_latent_register() || qd_expert_register() ||
+         qd_latent_register() || qd_expert_register() || qd_int8_register() ||
          qd_register_signatures(k_signatures, sizeof k_signatures / sizeof *k_signatures);
 }
 
@@ -83,9 +84,41 @@ static void emit_affine(qd_graph *g, const qd_op *op, uint32_t x, const qd_decod
           op->groups[0], op->groups[1], op->groups[2], op->width);
 }
 
-static void project(const qd_decoder_graph *f, qd_graph *g, uint32_t x, qd_decoder_matrix w,
-                    uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
+typedef struct {
+  uint32_t codes, steps, coded;
+} dec_i8;
+
+static void dec_i8_emit(qd_graph *g, const qd_op *op, const uint32_t *bufs) {
+  qd_emit(g, op->kernel, bufs, op->count, op->params, 3, op->groups[0], op->groups[1],
+          op->groups[2], op->width);
+}
+
+static void dec_i8_pack(qd_graph *g, dec_i8 *i8, uint32_t x, uint32_t K, uint32_t rows) {
+  if (i8->coded == x)
+    return;
   qd_op op = {0};
+  qd_int8_pack_g64(K, rows, &op);
+  dec_i8_emit(g, &op, B(x, i8->codes, i8->steps));
+  i8->coded = x;
+}
+
+static int dec_i8_ok(const dec_i8 *i8, qd_decoder_matrix w, uint32_t K, uint32_t N,
+                     uint32_t rows) {
+  return i8 && i8->codes && (w.format.bits == 4u || w.format.bits == 8u) &&
+         w.format.group == 64u &&
+         (w.format.table == QD_TYPE_BF16 || w.format.table == QD_TYPE_F16) &&
+         qd_int8_fits_g64(K, N, rows);
+}
+
+static void project(const qd_decoder_graph *f, qd_graph *g, dec_i8 *i8, uint32_t x,
+                    qd_decoder_matrix w, uint32_t y, uint32_t K, uint32_t N, uint32_t rows) {
+  qd_op op = {0};
+  if (dec_i8_ok(i8, w, K, N, rows)) {
+    dec_i8_pack(g, i8, x, K, rows);
+    qd_int8_affine_g64(K, N, rows, w.format.bits, w.format.table == QD_TYPE_F16, &op);
+    dec_i8_emit(g, &op, B(i8->codes, w.weight, w.scales, w.biases, y, i8->steps));
+    return;
+  }
   if (!w.format.bits) {
     qd_matrix m = {w.weight, w.scales, w.biases,
                    w.exl3_bits2 ? QD_EXL3_PACKED + w.exl3_bits2 : w.half_weight ? QD_EXL3_F16 : 0,
@@ -120,11 +153,23 @@ static void embed(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t r
 
 // silu(gate) * up of the normed rows n, F channels. A prompt chunk computes
 // both in one pass if they share a format.
-static void swiglu(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t n,
-                   uint32_t gate, uint32_t wide, uint32_t F, uint32_t rows) {
+static void swiglu(const qd_decoder_graph *f, qd_graph *g, dec_i8 *i8, const qd_decoder_layer *l,
+                   uint32_t n, uint32_t gate, uint32_t wide, uint32_t F, uint32_t rows) {
   uint32_t H = f->c.hidden;
   qd_op op = {0};
-  if (rows > CHUNK_ROWS && l->gate.format.bits &&
+  if (dec_i8_ok(i8, l->gate, H, F, rows) && dec_i8_ok(i8, l->up, H, F, rows) &&
+      l->gate.format.bits == 4u && l->up.format.bits == 4u) {
+    dec_i8_pack(g, i8, n, H, rows);
+    qd_int8_affine_g64(H, F, rows, 4u, l->gate.format.table == QD_TYPE_F16, &op);
+    dec_i8_emit(g, &op,
+                B(i8->codes, l->gate.weight, l->gate.scales, l->gate.biases, gate, i8->steps));
+    qd_int8_affine_g64_swiglu(H, F, rows, l->up.format.table == QD_TYPE_F16, &op);
+    dec_i8_emit(g, &op,
+                B(i8->codes, l->up.weight, l->up.scales, l->up.biases, gate, i8->steps));
+    return;
+  }
+  if (!dec_i8_ok(i8, l->gate, H, F, rows) && !dec_i8_ok(i8, l->up, H, F, rows) &&
+      rows > CHUNK_ROWS && l->gate.format.bits &&
       qd_affine_equal(l->gate.format, l->up.format) &&
       !qd_affine_swiglu(l->gate.format, H, F, rows, &op)) {
     qd_emit(g, op.kernel,
@@ -133,8 +178,8 @@ static void swiglu(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_laye
             op.count, op.params, 6, op.groups[0], op.groups[1], op.groups[2], op.width);
     return;
   }
-  project(f, g, n, l->gate, gate, H, F, rows);
-  project(f, g, n, l->up, wide, H, F, rows);
+  project(f, g, i8, n, l->gate, gate, H, F, rows);
+  project(f, g, i8, n, l->up, wide, H, F, rows);
   qd_op_swiglu(g, gate, wide, gate, rows * F);
 }
 
@@ -377,7 +422,7 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
     }
     if (c->sliding_window) {
       // Bias rounds before the residual. The old scaled input can hold both.
-      project(f, g, q, l->o, s.scaled, Q, H, rows);
+      project(f, g, NULL, q, l->o, s.scaled, Q, H, rows);
       qd_op_bias_add(g, s.scaled, l->o_bias, s.x, f->dummy, H, H, 0, H, rows);
       uint32_t old = s.x;
       s.x = s.scaled, s.scaled = old;
@@ -493,6 +538,15 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
   }
   uint32_t gate = widest ? take(f, m * widest * 2u) : 0;
   uint32_t wide = widest && (!c->latent || rows <= CHUNK_ROWS) ? take(f, m * widest * 2u) : 0;
+  dec_i8 i8 = {0};
+  if (f->int8_prefill && !c->exl3 && !verify && rows >= 64u) {
+    uint32_t max_k = H > Q ? H : Q;
+    if ((uint32_t)widest > max_k)
+      max_k = (uint32_t)widest;
+    i8.codes = take(f, qd_int8_code_bytes(max_k, rows));
+    i8.steps = take(f, qd_int8_step_bytes_g64(max_k, rows));
+  }
+  dec_i8 *i8p = i8.codes ? &i8 : NULL;
   if (f->error[0])
     return -1;
   if (c->latent)
@@ -505,14 +559,16 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     bool cache_only = output == QD_DECODER_STATE && i + 1u == c->layers;
     uint32_t next = i + 1u < c->layers ? f->layer[i + 1u].attention_norm : f->norm;
     uint32_t F = mlp_width(c, i);
+    if (i8p)
+      i8p->coded = 0;
     if (c->latent) {
       qd_latent_append(&g, &latent, &l->latent, &lw, n, start, rows);
     } else {
-      project(f, &g, n, l->k, k, H, KV, rows);
-      project(f, &g, n, l->v, v, H, KV, rows);
+      project(f, &g, i8p, n, l->k, k, H, KV, rows);
+      project(f, &g, i8p, n, l->v, v, H, KV, rows);
       if (c->sliding_window) {
         if (!cache_only)
-          project(f, &g, n, l->q, q, H, Q, rows);
+          project(f, &g, i8p, n, l->q, q, H, Q, rows);
         biased_heads(f, &g, l, q, k, v, qr, start, rows, cache_only);
       } else {
         rotate(f, &g, k, l->k_norm, kr, c->kv_heads, start, rows);
@@ -526,12 +582,14 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       qd_latent_attend(&g, &latent, &l->latent, &lw, n, start, rows);
     } else {
       if (!c->sliding_window) {
-        project(f, &g, n, l->q, q, H, Q, rows);
+        project(f, &g, i8p, n, l->q, q, H, Q, rows);
         rotate(f, &g, q, l->q_norm, qr, c->heads, start, rows);
       }
       attention(f, &g, i, qr, q, partial, start, rows, parts);
     }
-    project(f, &g, q, l->o, r, Q, H, rows);
+    if (i8p)
+      i8p->coded = 0;
+    project(f, &g, i8p, q, l->o, r, Q, H, rows);
     if (c->sliding_window)
       qd_op_bias_add(&g, r, l->o_bias, 0, f->dummy, H, H, 0, H, rows);
     EMIT(&g, "decoder_residual_norm", B(x, r, l->mlp_norm, n), B(H, qd_f32_bits(c->eps)), 1, rows,
@@ -548,8 +606,12 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
       ++moe_idx;
     }
     if (F) {
-      swiglu(f, &g, l, n, gate, wide, F, rows);
-      project(f, &g, gate, l->down, r, F, H, rows);
+      if (i8p)
+        i8p->coded = 0;
+      swiglu(f, &g, i8p, l, n, gate, wide, F, rows);
+      if (i8p)
+        i8p->coded = 0;
+      project(f, &g, i8p, gate, l->down, r, F, H, rows);
     }
     if (F && qd_decoder_has_experts(c, i)) {
       qd_op_add_rmsnorm(&g, x, r, ew.out, next, sum, n, f->dummy, H, c->eps, 0, rows);
@@ -561,13 +623,13 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     }
   }
   if (verify) {
-    project(f, &g, n, f->head, f->logits, H, V, rows);
+    project(f, &g, NULL, n, f->head, f->logits, H, V, rows);
     verify_argmax(f, &g, rows);
   } else if (output == QD_DECODER_LAST) {
     uint32_t last = n;
     if (rows > 1u)
       qd_op_copy(&g, n, last = r, H, (rows - 1u) * H, 0);
-    project(f, &g, last, f->head, f->logits, H, V, 1);
+    project(f, &g, NULL, last, f->head, f->logits, H, V, 1);
     qd_op_argmax(&g, f->logits, 0, f->pairs, f->token, f->dummy, V, 0, 0, 0);
   }
   return finish(f, &g, count);

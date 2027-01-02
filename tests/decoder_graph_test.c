@@ -699,6 +699,50 @@ int main(void) {
     check(3072, 8192, 24, 8, 128, 28, false, true, steps, false);
     check(2048, 8192, 32, 8, 64, 16, false, true, steps, false); // Llama 3.2 1B
   }
+  // Opt-in --prefill int8 on BF16 and F16 MLX g64 shared-decoder models.
+  for (int f16 = 0; f16 < 2; ++f16) {
+    table = f16 ? QD_TYPE_F16 : QD_TYPE_BF16;
+    static qd_op i8_ops[QD_DECODER_MAX_OPS];
+    static uint8_t i8_plan[QD_DECODER_MAX_OPS];
+    qd_decoder_graph *f = calloc(1, sizeof *f);
+    assert(f);
+    f->c = (qd_decoder_config){.hidden = 1024, .inter = 3072, .vocab = 151936, .layers = 4,
+                               .heads = 16, .kv_heads = 8, .head_dim = 128,
+                               .max_positions = 4096, .eps = 1e-6f, .rope = {.theta = 1e6f},
+                               .qk_norm = true, .tied = true, .steps = true, .f16 = f16 != 0};
+    f->int8_prefill = true;
+    f->capacity = CAPACITY;
+    uint32_t next = 1;
+    f->embed = f->head = matrix(&next);
+    uint32_t *single[] = {&f->norm, &f->frequencies, &f->io_ids, &f->dummy, &f->logits, &f->pairs,
+                          &f->token, &f->row_values, &f->row_ids, &f->row_tokens};
+    for (size_t j = 0; j < sizeof single / sizeof *single; ++j)
+      *single[j] = take(&next);
+    for (uint32_t l = 0; l < f->c.layers; ++l)
+      f->layer[l] = (qd_decoder_layer){
+          .attention_norm = take(&next), .mlp_norm = take(&next), .q = matrix(&next),
+          .k = matrix(&next), .v = matrix(&next), .o = matrix(&next), .gate = matrix(&next),
+          .up = matrix(&next), .down = matrix(&next), .q_norm = take(&next), .k_norm = take(&next),
+          .k_cache = take(&next), .v_cache = take(&next)};
+    f->scratch.create = counter;
+    f->scratch.context = &next;
+    f->scratch.lowest_handle = 1;
+    assert(!qd_decoder_graph_prime(f, CHUNK, VERIFY, i8_ops, QD_DECODER_MAX_OPS));
+    uint64_t bytes = f->scratch.bytes;
+    uint32_t n = 0;
+    assert(!qd_decoder_graph_build(f, 0, 64, QD_DECODER_LAST, i8_ops, QD_DECODER_MAX_OPS, &n));
+    assert(f->scratch.bytes == bytes && !qd_plan_ops(i8_ops, n, i8_plan));
+    assert(count_ops(i8_ops, n, "int8_pack_g64") == 4 * f->c.layers);
+    assert(count_ops(i8_ops, n, f16 ? "int8_affine_q4_g64_f16" : "int8_affine_q4_g64") ==
+           6 * f->c.layers);
+    assert(count_ops(i8_ops, n,
+                     f16 ? "int8_affine_q4_g64_swiglu_f16" : "int8_affine_q4_g64_swiglu") ==
+           f->c.layers);
+    for (uint32_t j = 0; j < n; ++j)
+      known(i8_ops[j].kernel);
+    qd_scratch_free(&f->scratch);
+    free(f);
+  }
   table = QD_TYPE_BF16;
   check_gpt_oss();
   check(2048, 6144, 32, 4, 128, 48, true, false, true, true); // Qwen3-30B-A3B

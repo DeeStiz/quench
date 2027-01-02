@@ -56,13 +56,14 @@ static int digest(const char *path, char out[65]) {
   return ok ? 0 : -1;
 }
 
-// The engine can fall back to either peer after qualifying its Metal tiles.
+// The engine can fall back to any peer after qualifying its Metal tiles.
 static int shader_digest(const char *library, char out[65]) {
-  char all[3][65] = {0};
-  const char *peers[] = {"stages-portable.metallib", "stages-mma.metallib"};
+  char all[4][65] = {0};
+  const char *peers[] = {"stages-portable.metallib", "stages-mma.metallib",
+                         "stages-linear.metallib"};
   if (digest(library, all[0]))
     return -1;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     char path[PATH_MAX];
     if (qd_beside(library, peers[i], path, sizeof path))
       return -1;

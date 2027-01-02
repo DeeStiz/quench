@@ -36,6 +36,18 @@ static inline unsigned qd_shape_group(unsigned g, const unsigned *params) {
 }
 
 enum { QD_TILE_NONE, QD_TILE_NATIVE, QD_TILE_SIMD };
+// Two-bit route per group packed across low and high QD_GROUPS planes:
+// 00 = native, 01 = portable (scalar), 10 = mma (8x8), 11 = linear (layout-independent MPP).
+enum { QD_ROUTE_NATIVE = 0, QD_ROUTE_PORTABLE = 1, QD_ROUTE_MMA = 2, QD_ROUTE_LINEAR = 3 };
+
+static inline unsigned qd_group_route(unsigned mask, unsigned group) {
+  return ((mask >> group) & 1u) | (((mask >> (group + QD_GROUPS)) & 1u) << 1);
+}
+
+static inline unsigned qd_route_bits(unsigned group, unsigned route) {
+  unsigned bit = 1u << group;
+  return ((route & 1u) ? bit : 0u) | ((route & 2u) ? (bit << QD_GROUPS) : 0u);
+}
 
 // Compare a reference and challenger. A missing timer cannot justify a switch.
 static inline int qd_tile_choice(int native_ok, int simd_ok, double native, double simd) {
@@ -44,26 +56,31 @@ static inline int qd_tile_choice(int native_ok, int simd_ok, double native, doub
   return simd_ok && isfinite(native) && isfinite(simd) && native > 0 && simd > 0 &&
          simd < native * 0.95 ? QD_TILE_SIMD : QD_TILE_NATIVE;
 }
-// Low plane selects scalar SIMD, high plane selects 8x8 MMA. Zero is native.
+// Every group uses 2 bits across the low and high QD_GROUPS planes (28 bits total).
 static inline int qd_valid_routes(unsigned mask) {
-  return !(mask >> (2 * QD_GROUPS)) && !(mask & (mask >> QD_GROUPS));
+  return !(mask >> (2 * QD_GROUPS));
 }
 
 // Whether a kernel that reads many rows is on the scalar path, which can make
 // wide chunks slower than four rows, and Glimmer's wide draft blocks than five. On matrix kernels they win on long
 // prompts only, from a length that tune_narrow measures.
 static inline int qd_wide_prefill_slow(unsigned mask) {
-  return !!(mask & (1u << QD_LAYOUT | 1u << QD_STAGED4 | 1u << QD_STAGED8 | 1u << QD_WIDE4 |
-                    1u << QD_WIDE8 | 1u << QD_DENSE | 1u << QD_GLU | 1u << QD_DUAL));
+  // Only QD_ROUTE_PORTABLE (low bit set, high bit clear) is scalar; linear MPP
+  // and 8x8 MMA are matrix paths.
+  unsigned scalar = mask & ~(mask >> QD_GROUPS);
+  return !!(scalar & (1u << QD_LAYOUT | 1u << QD_STAGED4 | 1u << QD_STAGED8 | 1u << QD_WIDE4 |
+                      1u << QD_WIDE8 | 1u << QD_DENSE | 1u << QD_GLU | 1u << QD_DUAL));
 }
 
-static inline unsigned qd_select_routes(unsigned native, unsigned portable, unsigned mma,
-                                        const double *s, const double *m) {
+static inline unsigned qd_select_routes_with_linear(unsigned native, unsigned linear,
+                                                    unsigned portable, unsigned mma,
+                                                    const double *l, const double *s,
+                                                    const double *m) {
   unsigned mask = 0;
   for (unsigned i = 0; i < QD_GROUPS; ++i) {
     unsigned bit = 1u << i;
     // A fallback can round differently. Never replace a correct native
-    // kernel on synthetic timing alone. Compare the two fallback paths.
+    // kernel on synthetic timing alone. Compare the fallback paths.
     if (native & bit)
       continue;
     int choice = qd_tile_choice(portable & bit, mma & bit, s[i], m[i]);
@@ -74,10 +91,36 @@ static inline unsigned qd_select_routes(unsigned native, unsigned portable, unsi
       choice = QD_TILE_NATIVE;
     if (i == QD_ATTN && choice == QD_TILE_SIMD && (portable & bit))
       choice = qd_tile_choice(1, 1, s[QD_GROUPS], m[QD_GROUPS]);
+    unsigned route = choice == QD_TILE_SIMD ? QD_ROUTE_MMA
+                     : choice == QD_TILE_NATIVE ? QD_ROUTE_PORTABLE
+                                                : QD_ROUTE_NATIVE;
+    if (linear & bit) {
+      if (!choice) {
+        route = QD_ROUTE_LINEAR;
+        choice = QD_TILE_SIMD;
+      } else {
+        double best_t = route == QD_ROUTE_MMA ? m[i] : s[i];
+        int use_lin = qd_tile_choice(1, 1, best_t, l[i]) == QD_TILE_SIMD;
+        if (i == QD_LAYOUT && (linear != QD_ALL_TILES || l[i] >= 0.9 * best_t))
+          use_lin = 0;
+        if (i == QD_ATTN && use_lin) {
+          double best_long = route == QD_ROUTE_MMA ? m[QD_GROUPS] : s[QD_GROUPS];
+          use_lin = qd_tile_choice(1, 1, best_long, l[QD_GROUPS]) == QD_TILE_SIMD;
+        }
+        if (use_lin)
+          route = QD_ROUTE_LINEAR;
+      }
+    }
     if (!choice)
       return ~0u;
-    mask |= choice == QD_TILE_SIMD ? bit << QD_GROUPS : bit;
+    mask |= qd_route_bits(i, route);
   }
   return mask;
+}
+
+static inline unsigned qd_select_routes(unsigned native, unsigned portable, unsigned mma,
+                                        const double *s, const double *m) {
+  static const double zeros[QD_GROUPS + 1] = {0};
+  return qd_select_routes_with_linear(native, 0, portable, mma, zeros, s, m);
 }
 #endif

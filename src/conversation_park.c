@@ -320,7 +320,8 @@ int qd_park_disk_key(const char *model_dir, const char *aux_dir,
   char fmt[64];
   snprintf(fmt, sizeof fmt, "%s-d%u-p%d-l%d-n%u%s", qd_kv_name(kv_cache_q4),
            loop_depth, loop_present != 0, loopres != 0, norm_flags,
-           matrix_prefill ? "-mx" : "");
+           (matrix_prefill & 2) ? ((matrix_prefill & 1) ? "-mx-a8" : "-a8")
+                                : (matrix_prefill ? "-mx" : ""));
   return qp_model_namespace_hash("qwen3_5", fmt, 1, model_dir, aux_dir,
                                  library_path, capacity, chunk, key);
 }

@@ -68,13 +68,18 @@ static uint32_t *freeSlots, *retiring;
 static size_t freeCount, retiringCount, retiringCap, slotsMade;
 static uint32_t generation, next_generation;
 
-static id<MTLLibrary> library, alternateLibrary, mmaLibrary;
+static id<MTLLibrary> library, alternateLibrary, mmaLibrary, linearLibrary;
 static unsigned tileMask;
 
 static id<MTLLibrary> tile_source(unsigned group, id<MTLLibrary> primary,
-                                   id<MTLLibrary> alternate, id<MTLLibrary> mma, unsigned mask) {
-  unsigned bit = 1u << group;
-  return mask & bit ? alternate : mask & (bit << QD_GROUPS) ? mma : primary;
+                                   id<MTLLibrary> alternate, id<MTLLibrary> mma,
+                                   id<MTLLibrary> linear, unsigned mask) {
+  switch (qd_group_route(mask, group)) {
+  case QD_ROUTE_PORTABLE: return alternate;
+  case QD_ROUTE_MMA:      return mma;
+  case QD_ROUTE_LINEAR:   return linear;
+  default:                return primary;
+  }
 }
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
@@ -297,7 +302,8 @@ static BOOL pipeline_fits(NSString *name, id<MTLComputePipelineState> p) {
 static char open_error[1024];
 const char *stage_open_error(void) { return open_error; }
 
-static int stage_open_raw(const char *path, const char *peer, const char *mma, unsigned mask) {
+static int stage_open_raw(const char *path, const char *peer, const char *mma,
+                          const char *linear, unsigned mask) {
   @autoreleasepool {
     NSError *error = nil;
     open_error[0] = 0;
@@ -318,7 +324,7 @@ static int stage_open_raw(const char *path, const char *peer, const char *mma, u
     struct stat libStat;
     BOOL hasStat = (stat(path, &libStat) == 0);
     const char *noCacheEnv = getenv("QUENCH_NO_PIPELINE_CACHE");
-    BOOL allowProcCache = !peer && !mma &&
+    BOOL allowProcCache = !peer && !mma && !linear &&
         !(noCacheEnv && noCacheEnv[0] && strcmp(noCacheEnv, "0") != 0);
     BOOL cacheHit =
         allowProcCache && hasStat && pipelineCache.valid &&
@@ -369,7 +375,8 @@ static int stage_open_raw(const char *path, const char *peer, const char *mma, u
     tileMask = mask;
     alternateLibrary = peer ? [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(peer)] error:&error] : nil;
     mmaLibrary = mma ? [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(mma)] error:&error] : nil;
-    if ((mma && !mmaLibrary) || (peer && !alternateLibrary) || !library || !compiler || !queue || !residency || !allocator ||
+    linearLibrary = linear ? [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(linear)] error:&error] : nil;
+    if ((linear && !linearLibrary) || (mma && !mmaLibrary) || (peer && !alternateLibrary) || !library || !compiler || !queue || !residency || !allocator ||
         !command || !second_allocator || !second_command) {
       snprintf(open_error, sizeof open_error, "Metal initialization failed: %s",
                error.localizedDescription.UTF8String ?: "a command queue, allocator or residency set could not be created");
@@ -404,17 +411,18 @@ static int stage_open_raw(const char *path, const char *peer, const char *mma, u
   }
 }
 
-static unsigned qualified_open(const char *path, const char *peer, const char *mma, unsigned mask,
+static unsigned qualified_open(const char *path, const char *peer, const char *mma,
+                               const char *linear, unsigned mask,
                                int full, double *timing) {
-  if (stage_open_raw(path, peer, mma, mask))
+  if (stage_open_raw(path, peer, mma, linear, mask))
     return 0;
-  if (!peer && !mma && !full && pipelineCache.qualified && library == pipelineCache.library)
+  if (!peer && !mma && !linear && !full && pipelineCache.qualified && library == pipelineCache.library)
     return QD_ALL_TILES;
   unsigned passed = tile_qualify(full, timing);
   if (passed != QD_ALL_TILES) {
     snprintf(open_error, sizeof open_error, "Metal tile CPU check failed (groups 0x%x)",
              QD_ALL_TILES ^ passed);
-    if (!peer && !mma && library == pipelineCache.library)
+    if (!peer && !mma && !linear && library == pipelineCache.library)
       pipelineCache.qualified = NO;
     return passed;
   }
@@ -425,7 +433,7 @@ static unsigned qualified_open(const char *path, const char *peer, const char *m
     [residency removeAllocation:buffer];
   [buffers removeAllObjects];
   residencyDirty = YES;
-  if (!peer && !mma && library == pipelineCache.library)
+  if (!peer && !mma && !linear && library == pipelineCache.library)
     pipelineCache.qualified = YES;
   return passed;
 }
@@ -452,16 +460,21 @@ static int tile_path(const char *path, const char *variant, char *out) {
 // The process cache above is for compiled pipelines. This separate cache
 // saves the result of the full fixture sweep, never a path or executable.
 // A fresh process still has to pass the short live checks before use.
-static NSString *tile_key(const char *path, const char *other, const char *mma) {
+static NSString *tile_key(const char *path, const char *other, const char *mma,
+                          const char *linear) {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   if (!device)
     return nil;
   NSMutableData *key = [NSMutableData data];
   NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
-  [key appendData:[[NSString stringWithFormat:@"tiles-v6/" QUENCH_VERSION "/%llu/%@/%@",
+  [key appendData:[[NSString stringWithFormat:@"tiles-v7/" QUENCH_VERSION "/%llu/%@/%@",
                     (unsigned long long)device.registryID, device.name, os]
                      dataUsingEncoding:NSUTF8StringEncoding]];
-  NSArray *libraries = mma ? @[@(path), @(other), @(mma)] : @[@(path), @(other)];
+  NSMutableArray *libraries = [NSMutableArray arrayWithObjects:@(path), @(other), nil];
+  if (mma)
+    [libraries addObject:@(mma)];
+  if (linear)
+    [libraries addObject:@(linear)];
   for (NSString *name in libraries) {
     NSData *lib = [NSData dataWithContentsOfFile:name options:NSDataReadingMappedIfSafe error:nil];
     if (!lib || lib.length > UINT32_MAX)
@@ -478,12 +491,13 @@ static NSString *tile_key(const char *path, const char *other, const char *mma) 
   return file;
 }
 
-static NSString *tile_record(const char *path, const char *other, const char *mma) {
+static NSString *tile_record(const char *path, const char *other, const char *mma,
+                             const char *linear) {
   const char *home = getenv("HOME");
   const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
   if (!home || home[0] != '/' || (disabled && *disabled && strcmp(disabled, "0")))
     return nil;
-  NSString *file = tile_key(path, other, mma);
+  NSString *file = tile_key(path, other, mma, linear);
   if (!file)
     return nil;
   NSString *dir = [@(home) stringByAppendingPathComponent:@".quench/tuning"];
@@ -505,10 +519,12 @@ static int cached_mask(NSString *record) {
 // Include all shader digests and the actual plan in model calibration keys.
 int stage_tile_identity(const char *path, char *key, size_t size) {
   @autoreleasepool {
-    char other[PATH_MAX], mma[PATH_MAX];
+    char other[PATH_MAX], mma[PATH_MAX], linear[PATH_MAX];
     if (tile_path(path, "portable", other))
       return -1;
-    NSString *record = tile_record(path, other, tile_path(path, "mma", mma) ? NULL : mma);
+    NSString *record = tile_record(path, other,
+                                   tile_path(path, "mma", mma) ? NULL : mma,
+                                   tile_path(path, "linear", linear) ? NULL : linear);
     int mask = cached_mask(record);
     if (mask < 0)
       return -1;
@@ -522,13 +538,17 @@ unsigned stage_routes(void) { return routes; }
 
 int stage_live_tile_identity(const char *path, char *key, size_t size) {
   @autoreleasepool {
-    char other[PATH_MAX], mma[PATH_MAX];
+    char other[PATH_MAX], mma[PATH_MAX], linear[PATH_MAX];
     if (tile_path(path, "portable", other))
       return -1;
     int have_mma = !tile_path(path, "mma", mma);
-    if (!have_mma && (routes >> QD_GROUPS))
+    int have_linear = !tile_path(path, "linear", linear);
+    unsigned used_mma = (routes >> QD_GROUPS) & ~routes;
+    unsigned used_lin = routes & (routes >> QD_GROUPS);
+    if ((!have_mma && used_mma) || (!have_linear && used_lin))
       return -1;
-    NSString *name = tile_key(path, other, have_mma ? mma : NULL);
+    NSString *name = tile_key(path, other, have_mma ? mma : NULL,
+                              have_linear ? linear : NULL);
     if (!name)
       return -1;
     int n = snprintf(key, size, "%s-%u", name.UTF8String, routes);
@@ -537,43 +557,61 @@ int stage_live_tile_identity(const char *path, char *key, size_t size) {
 }
 
 static int open_routes(const char *path, const char *other, const char *mma,
-                       unsigned mask, int full) {
+                       const char *linear, unsigned mask, int full) {
   routes = mask;
-  unsigned simd = mask & QD_ALL_TILES, matrix = mask >> QD_GROUPS;
+  unsigned simd = mask & ~(mask >> QD_GROUPS);
+  unsigned matrix = (mask >> QD_GROUPS) & ~mask;
+  unsigned lin = mask & (mask >> QD_GROUPS);
   // When no group uses native, don't require a loadable native library.
-  if ((simd | matrix) == QD_ALL_TILES) {
-    path = matrix ? mma : other;
-    mask = matrix ? simd : 0;
-    matrix = 0;
-    simd = mask;
+  if ((simd | matrix | lin) == QD_ALL_TILES) {
+    if (lin) {
+      path = linear;
+      mask &= ~(lin | (lin << QD_GROUPS));
+      lin = 0;
+    } else if (matrix) {
+      path = mma;
+      mask = simd;
+      matrix = 0;
+    } else {
+      path = other;
+      mask = 0;
+      simd = 0;
+    }
   }
   return qualified_open(path, simd ? other : NULL, matrix ? mma : NULL,
-                        mask, full, NULL) == QD_ALL_TILES ? 0 : -1;
+                        lin ? linear : NULL, mask, full, NULL) == QD_ALL_TILES ? 0 : -1;
 }
 
 static int select_tiles(const char *path, int diagnostic) {
-  char other[PATH_MAX], mma[PATH_MAX];
+  char other[PATH_MAX], mma[PATH_MAX], linear_path[PATH_MAX];
   int have_mma = !tile_path(path, "mma", mma);
+  int have_linear = !tile_path(path, "linear", linear_path);
   if (tile_path(path, "portable", other) || (diagnostic && !have_mma)) {
     if (diagnostic) {
       fprintf(stderr, "missing or unsafe portable or MMA tile library\n");
       return 1;
     }
-    return open_routes(path, NULL, NULL, 0, 1);
+    return open_routes(path, NULL, NULL, NULL, 0, 1);
   }
-  NSString *record = tile_record(path, other, have_mma ? mma : NULL);
+  NSString *record = tile_record(path, other, have_mma ? mma : NULL,
+                                 have_linear ? linear_path : NULL);
   int cached = cached_mask(record);
-  if (!diagnostic && cached >= 0 && (have_mma || !(cached >> QD_GROUPS))) {
-    if (!open_routes(path, other, mma, (unsigned)cached, 0))
-      return 0;
-    stage_close();
-    [NSFileManager.defaultManager removeItemAtPath:record error:nil];
+  if (!diagnostic && cached >= 0) {
+    unsigned cm = (unsigned)cached;
+    unsigned need_mma = (cm >> QD_GROUPS) & ~cm;
+    unsigned need_lin = cm & (cm >> QD_GROUPS);
+    if ((have_mma || !need_mma) && (have_linear || !need_lin)) {
+      if (!open_routes(path, other, mma, linear_path, cm, 0))
+        return 0;
+      stage_close();
+      [NSFileManager.defaultManager removeItemAtPath:record error:nil];
+    }
   }
 
   qd_hardware hw = {0};
   qd_hardware_probe(&hw);
   if (!diagnostic && qd_native_profile(&hw)) {
-    if (!open_routes(path, NULL, NULL, 0, 1)) {
+    if (!open_routes(path, NULL, NULL, NULL, 0, 1)) {
       unsigned bytes[] = {0, ~0u};
       if (record)
         [[NSData dataWithBytes:bytes length:sizeof bytes] writeToFile:record atomically:YES];
@@ -582,7 +620,7 @@ static int select_tiles(const char *path, int diagnostic) {
     stage_close();
   }
   double n[QD_GROUPS + 1] = {0}, s[QD_GROUPS + 1] = {0};
-  unsigned native = qualified_open(path, NULL, NULL, 0, diagnostic ? 1 : QD_TILE_RECHECK,
+  unsigned native = qualified_open(path, NULL, NULL, NULL, 0, diagnostic ? 1 : QD_TILE_RECHECK,
                                    diagnostic ? n : NULL);
   // When every group passed, qd_select_routes always returns zero.
   // Only a diagnostic needs measurements for unreachable alternatives.
@@ -595,23 +633,32 @@ static int select_tiles(const char *path, int diagnostic) {
   if (native != QD_ALL_TILES)
     fprintf(stderr, "quench: native: %s\n", stage_open_error());
   stage_close();
-  unsigned portable = qualified_open(other, NULL, NULL, 0, 1, s);
+  unsigned portable = qualified_open(other, NULL, NULL, NULL, 0, 1, s);
   if (portable != QD_ALL_TILES)
     fprintf(stderr, "quench: portable: %s\n", stage_open_error());
   stage_close();
   double m[QD_GROUPS + 1] = {0};
   unsigned matrix = 0;
   if (have_mma) {
-    matrix = qualified_open(mma, NULL, NULL, 0, 1, m);
+    matrix = qualified_open(mma, NULL, NULL, NULL, 0, 1, m);
     if (matrix != QD_ALL_TILES)
       fprintf(stderr, "quench: mma: %s\n", stage_open_error());
     stage_close();
   }
-  unsigned mask = qd_select_routes(native, portable, matrix, s, m);
+  double l[QD_GROUPS + 1] = {0};
+  unsigned lin = 0;
+  // Report schema 2 validates the three legacy backends (native/portable/mma).
+  if (have_linear && diagnostic != 2) {
+    lin = qualified_open(linear_path, NULL, NULL, NULL, 0, 1, l);
+    if (lin != QD_ALL_TILES)
+      fprintf(stderr, "quench: linear: %s\n", stage_open_error());
+    stage_close();
+  }
+  unsigned mask = qd_select_routes_with_linear(native, lin, portable, matrix, l, s, m);
   int valid = qd_valid_routes(mask);
   if (valid) {
     // Verify the actual combination before publishing it.
-    valid = !open_routes(path, other, mma, mask, mask && mask != QD_ALL_TILES);
+    valid = !open_routes(path, other, mma, linear_path, mask, mask && mask != QD_ALL_TILES);
     if (diagnostic || !valid)
       stage_close();
   }
@@ -628,13 +675,22 @@ static int select_tiles(const char *path, int diagnostic) {
     }
     for (unsigned i = 0; i < QD_GROUPS; ++i) {
       unsigned bit = 1u << i;
-      const char *choice = !valid ? "none" : mask & bit ? "portable" :
-                           mask & (bit << QD_GROUPS) ? "mma" : "native";
+      unsigned r = qd_group_route(mask, i);
+      const char *choice = !valid ? "none"
+                           : r == QD_ROUTE_PORTABLE ? "portable"
+                           : r == QD_ROUTE_MMA      ? "mma"
+                           : r == QD_ROUTE_LINEAR   ? "linear"
+                                                    : "native";
       if (diagnostic == 2)
         printf("%s\"%s\":{\"native_pass\":%s,\"portable_pass\":%s,"
                "\"native_us\":%.3f,\"portable_us\":%.3f,\"mma_pass\":%s,\"mma_us\":%.3f,\"selected\":\"%s\"}",
                i ? "," : "", qd_group_names[i], native & bit ? "true" : "false",
                portable & bit ? "true" : "false", n[i]*1e6, s[i]*1e6, matrix & bit ? "true" : "false", m[i]*1e6, choice);
+      else if (have_linear)
+        printf("%s: native %s %.2f us, linear %s %.2f us, portable %s %.2f us, mma %s %.2f us, selected %s\n",
+               qd_group_names[i], native & bit ? "PASS" : "FAIL", n[i]*1e6,
+               lin & bit ? "PASS" : "FAIL", l[i]*1e6,
+               portable & bit ? "PASS" : "FAIL", s[i]*1e6, matrix & bit ? "PASS" : "FAIL", m[i]*1e6, choice);
       else
         printf("%s: native %s %.2f us, portable %s %.2f us, mma %s %.2f us, selected %s\n",
                qd_group_names[i], native & bit ? "PASS" : "FAIL", n[i]*1e6,
@@ -652,7 +708,8 @@ static int select_tiles(const char *path, int diagnostic) {
   if (![[NSData dataWithBytes:bytes length:sizeof bytes] writeToFile:record ?: @"" atomically:YES])
     fprintf(stderr, "quench: cannot save the kernel choice in ~/.quench/tuning, so every start "
                     "checks the kernels again and takes longer\n");
-  return diagnostic == 1 && (native != QD_ALL_TILES || portable != QD_ALL_TILES || matrix != QD_ALL_TILES);
+  return diagnostic == 1 && (native != QD_ALL_TILES || portable != QD_ALL_TILES || matrix != QD_ALL_TILES ||
+                             (have_linear && lin != QD_ALL_TILES));
 }
 
 int stage_prepare_tiles(const char *path) {
@@ -1144,7 +1201,7 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
     id<MTLComputePipelineState> p = pipelines[key];
     if (!p) {
       MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
-      fn.library = tile_source(group, library, alternateLibrary, mmaLibrary, tileMask);
+      fn.library = tile_source(group, library, alternateLibrary, mmaLibrary, linearLibrary, tileMask);
       fn.name = name;
       MTL4ComputePipelineDescriptor *desc = [MTL4ComputePipelineDescriptor new];
       desc.computeFunctionDescriptor = fn;
@@ -1291,13 +1348,14 @@ int stage_compile_pipelines(const char *const *kernels, uint32_t count) {
     for (NSUInteger i = 0; i < n; ++i)
       [compiled addObject:[NSNull null]];
     id<MTL4Compiler> shared = compiler;
-    id<MTLLibrary> source = library, alternate = alternateLibrary, mma = mmaLibrary;
+    id<MTLLibrary> source = library, alternate = alternateLibrary, mma = mmaLibrary,
+                   linear = linearLibrary;
     unsigned mask = tileMask;
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                    ^(size_t i) {
                      MTL4LibraryFunctionDescriptor *fn =
                          [MTL4LibraryFunctionDescriptor new];
-                     fn.library = tile_source(qd_tile_group(names[i].UTF8String), source, alternate, mma, mask);
+                     fn.library = tile_source(qd_tile_group(names[i].UTF8String), source, alternate, mma, linear, mask);
                      fn.name = names[i];
                      MTL4ComputePipelineDescriptor *desc =
                          [MTL4ComputePipelineDescriptor new];
@@ -1928,7 +1986,7 @@ void stage_close(void) {
     residency = nil;
     compiler = nil;
     library = nil;
-    alternateLibrary = mmaLibrary = nil;
+    alternateLibrary = mmaLibrary = linearLibrary = nil;
     tileMask = 0;
     command = nil;
     allocator = nil;
@@ -1956,7 +2014,7 @@ struct qd_stage_ctx {
   uint32_t *freeSlots, *retiring;
   size_t freeCount, retiringCount, retiringCap, slotsMade;
   uint32_t generation;
-  id<MTLLibrary> alternate, mma;
+  id<MTLLibrary> alternate, mma, linear;
   unsigned mask;
   id<MTLLibrary> library;
   id<MTL4Compiler> compiler;
@@ -2018,6 +2076,7 @@ static void snapshot_stage_ctx(struct qd_stage_ctx *c) {
   c->library = library;
   c->alternate = alternateLibrary;
   c->mma = mmaLibrary;
+  c->linear = linearLibrary;
   c->mask = tileMask;
   c->compiler = compiler;
   c->residency = residency;
@@ -2080,6 +2139,7 @@ static void restore_stage_ctx(struct qd_stage_ctx *c) {
   library = c->library;
   alternateLibrary = c->alternate;
   mmaLibrary = c->mma;
+  linearLibrary = c->linear;
   tileMask = c->mask;
   compiler = c->compiler;
   residency = c->residency;

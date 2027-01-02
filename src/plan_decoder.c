@@ -115,6 +115,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   if (g && ops) {
     g->c = c;
     g->kv_mode = o->nvfp4;
+    g->int8_prefill = o->int8_prefill && !c.exl3;
     g->capacity = cap;
     g->gpu_cores = o->gpu_cores;
     g->split = o->expert_bytes != 0 && c.experts && !c.exl3;

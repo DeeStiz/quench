@@ -2,7 +2,7 @@
 
 `--prefill int8` rounds the inputs of a model's large matrix products to 8-bit integers while it reads a prompt. The M5's matrix units multiply small integers about twice as fast as BF16, so the first token of a long prompt comes sooner. The weights keep their stored 4-bit or 8-bit codes. Generated tokens, draft checks and draft models stay in BF16.
 
-[Qwen4](#qwen4) and [Muse Glimmer](#muse-glimmer) have it.
+[Qwen4](#qwen4), [Muse Glimmer](#muse-glimmer), [Qwen3.5](#qwen35), [Gemma 4](#gemma-4) and the [shared decoder](#shared-decoder) have it.
 
 This changes precision. A reply can differ from the BF16 one, so read how it scored on [Qwen4](#qwen4s-accuracy) or [Glimmer](#quality) before turning it on.
 
@@ -133,6 +133,22 @@ Staging per-block weight scales/offsets and row quantization parameters into thr
 | `int8_affine_q8_g64_f16` (g64 8-bit) | 11.59 ms (47.0 TFLOPS) | 12.29 ms (44.3 TFLOPS) |
 
 End-to-end 2,048-token prefill on `Muse-Glimmer-1.5-30B-INT4` (`--prefill int8`) dropped from `1308.4 ms` to `1237.9 ms` (`1565 → 1654 tok/s`, **1.06×**, bit-exact). On mixed-width `Muse-Glimmer-1.5-30B-Quench4` (4/5/6/8-bit), `--prefill int8` agreed on 32/32 greedy tokens (`1927.1 ms` vs `1897.8 ms` BF16, `0.98×`) because 5/6-bit fallback layers and 8-bit `g64` projections offset the 1.10–1.12× 4-bit matmul win; BF16 remains the default.
+
+## Qwen3.5
+
+MLX checkpoints whose projections are 4-bit or 8-bit affine weights in groups of 64 use the group-64 8-bit kernels for prompt chunks of 64 rows or more. EXL3 checkpoints keep BF16. When a layer's gate and up projections are both 4-bit, they share one packed input and the second product fuses the SwiGLU activation (`int8_affine_q4_g64_swiglu`); otherwise each projection runs separately. Packed codes and steps are sized for the widest projection and reused until the input buffer changes. The disk prefix key records the prompt mode (`-mx-a8` with matrix prefill, `-a8` without), so a saved prefix is never mixed with BF16.
+
+## Gemma 4
+
+MLX checkpoints with 4-bit or 8-bit affine weights in groups of 64 use the group-64 8-bit kernels for prompt chunks of 64 rows or more. The fused GeGLU projection is skipped while 8-bit prompts are active so the gate and up projections can each take the 8-bit path; the separate `gemma_geglu` step follows. The prompt-mode flag is part of the disk prefix key.
+
+## Shared decoder
+
+The shared decoder (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS and Mistral Small 4) uses the group-64 8-bit kernels for prompt chunks of 64 rows or more when the checkpoint's matrices are MLX 4-bit or 8-bit affine weights in groups of 64. EXL3 checkpoints keep BF16. Consecutive projections of the same input (for example K and V, or Q, K and V) share one pack. The vocabulary head, generated tokens and draft checks stay in BF16.
+
+## Accuracy of the newer paths
+
+On the 48 GiB M5 Max with macOS 27.3, a 128-token synthetic prompt and 16 greedy tokens gave the same output IDs in BF16 and 8-bit on Qwen3.8 27B, Qwen3 0.6B, Llama 3.2 1B, GLM-4.7-Flash 4-bit, Gemma 4 E2B and Gemma 4 12B. Gemma 4 E4B (MLX 4-bit) matched the first three tokens and then differed at token 4 (`128242` in BF16 against `37815` in 8-bit). That is one synthetic input, not a quality measurement: scores on real text have not been compared for these families. Leaving out `--prefill` keeps BF16; `auto` chooses 8-bit on an M5 or newer with macOS 27, as in the table above.
 
 ## Checks
 

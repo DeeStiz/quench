@@ -19,8 +19,205 @@ typedef vec<B, 4> B4;
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
 
+#ifdef QD_LINEAR_TILES
+// Layout-independent MPP dense attention: stages Q, K, V in threadgroup memory
+// and uses tensor_inline + matmul2d + get_multidimensional_index() with zero
+// opaque lane assumptions (Apple10/11+ safe).
+template <bool split>
+inline void dense_attention_linear(device const B *query, device const B *keys,
+                                   device const B *values, device float *partial,
+                                   constant uint *p, uint3 g, uint lane, uint sg,
+                                   threadgroup B (&kv_sh)[2][32 * 32],
+                                   threadgroup B (&q_sh)[4][2][16 * 32],
+                                   threadgroup float (&s_sh)[4][2][16 * 32]) {
+  uint past = p[0], count = p[1], total = past + count;
+  uint stride = p[2] ? p[2] : total;
+  uint head = g.x, kv = head / 8u, group = sg / 2u, side = sg % 2u;
+  uint row0 = g.y * 64u + group * 16u;
+  uint limit = min(total, past + min(count, g.y * 64u + 64u));
+  uint first_key = split ? g.z * p[3] * 32u : 0u;
+  if (split)
+    limit = min(limit, (g.z + 1u) * p[3] * 32u);
+  uint ch_base = side * 128u;
+  device const B *kbase = keys + ulong(kv) * stride * 256u + ch_base;
+  device const B *vbase = values + ulong(kv) * stride * 256u + ch_base;
+
+  using t_q = tensor<threadgroup B, extents<int, 32, 16>, tensor_inline>;
+  using t_k = tensor<threadgroup B, extents<int, 32, 32>, tensor_inline>;
+  using t_p = tensor<threadgroup float, extents<int, 32, 16>, tensor_inline>;
+  t_q tq(q_sh[group][side], extents<int, 32, 16>());
+  t_k tkv(kv_sh[side], extents<int, 32, 32>());
+  t_p tp(s_sh[group][0], extents<int, 32, 16>());
+  constexpr auto score_spec = matmul2d_descriptor(
+      16, 32, 32, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto value_spec = matmul2d_descriptor(
+      16, 32, 32, false, false, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<score_spec, execution_simdgroup> score_op;
+  matmul2d<value_spec, execution_simdgroup> value_op;
+  auto out0 = value_op.template get_destination_cooperative_tensor<t_p, t_k, float>();
+  auto out1 = value_op.template get_destination_cooperative_tensor<t_p, t_k, float>();
+  auto out2 = value_op.template get_destination_cooperative_tensor<t_p, t_k, float>();
+  auto out3 = value_op.template get_destination_cooperative_tensor<t_p, t_k, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < out0.get_capacity(); ++i)
+    if (out0.is_valid_element(i))
+      out0[i] = out1[i] = out2[i] = out3[i] = 0.f;
+
+  float largest[16], denom[16], rescale[16];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < 16u; ++r) {
+    largest[r] = -INFINITY;
+    denom[r] = 0.f;
+  }
+
+  for (uint first = first_key; first < limit; first += 32u) {
+    auto sc = score_op.template get_destination_cooperative_tensor<t_q, t_k, float>();
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i))
+        sc[i] = 0.f;
+
+    for (uint d = 0; d < 4u; ++d) {
+      uint ch = d * 32u;
+      // 4 row-groups cooperatively load 32 keys x 32 channels (8 keys per group).
+      uint k_row = group * 8u + (lane >> 2);
+      uint k_col = (lane & 3u) * 8u;
+      uint k_tok = min(first + k_row, total - 1u);
+      *(threadgroup B8 *)(kv_sh[side] + k_row * 32u + k_col) =
+          *(device const B8 *)(kbase + ulong(k_tok) * 256u + ch + k_col);
+      // Each SG loads its 16 query rows x 32 channels (16 BF16 per lane).
+#pragma clang loop unroll(full)
+      for (uint rep = 0; rep < 2u; ++rep) {
+        uint idx = lane + rep * 32u;
+        uint qr = idx >> 2, qc = (idx & 3u) * 8u;
+        uint q_tok = min(row0 + qr, count - 1u);
+        *(threadgroup B8 *)(q_sh[group][side] + qr * 32u + qc) =
+            *(device const B8 *)(query + (ulong(q_tok) * 16u + head) * 256u + ch_base + ch + qc);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      score_op.run(tq, tkv, sc);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < sc.get_capacity(); ++i)
+      if (sc.is_valid_element(i)) {
+        auto xy = sc.get_multidimensional_index(i);
+        s_sh[group][side][uint(xy[1]) * 32u + uint(xy[0])] = sc[i];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Exact row-wise online softmax over the 32 keys (lane == key offset).
+    // Both sides read s_sh[group][0] (partial scores) here, so hold the
+    // weights in registers until a barrier has passed before overwriting it.
+    uint key = first + lane;
+    float wv[16];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 16u; ++r) {
+      uint row = row0 + r;
+      bool valid = row < count && key <= past + row;
+      float s = valid ? (s_sh[group][0][r * 32u + lane] + s_sh[group][1][r * 32u + lane]) *
+                            (1.44269504089f / 16.f)
+                      : -INFINITY;
+      float pk = max(largest[r], simd_max(s));
+      float prev = isinf(pk) ? 1.f : fast::exp2(largest[r] - pk);
+      float w = valid ? fast::exp2(s - pk) : 0.f;
+      denom[r] = denom[r] * prev + simd_sum(w);
+      largest[r] = pk;
+      rescale[r] = prev;
+      wv[r] = w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (side == 0u) {
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 16u; ++r)
+        s_sh[group][0][r * 32u + lane] = wv[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < out0.get_capacity(); ++i)
+      if (out0.is_valid_element(i)) {
+        float sc_r = rescale[uint(out0.get_multidimensional_index(i)[1])];
+        out0[i] *= sc_r;
+        out1[i] *= sc_r;
+        out2[i] *= sc_r;
+        out3[i] *= sc_r;
+      }
+
+    for (uint t = 0; t < 4u; ++t) {
+      uint ch = t * 32u;
+      uint v_row = group * 8u + (lane >> 2);
+      uint v_col = (lane & 3u) * 8u;
+      uint v_tok = min(first + v_row, total - 1u);
+      *(threadgroup B8 *)(kv_sh[side] + v_row * 32u + v_col) =
+          *(device const B8 *)(vbase + ulong(v_tok) * 256u + ch + v_col);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (t == 0u)
+        value_op.run(tp, tkv, out0);
+      else if (t == 1u)
+        value_op.run(tp, tkv, out1);
+      else if (t == 2u)
+        value_op.run(tp, tkv, out2);
+      else
+        value_op.run(tp, tkv, out3);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+#define STORE_OUT(T_IDX, ACC)                                                  \
+  for (uint i = 0; i < ACC.get_capacity(); ++i)                                \
+    if (ACC.is_valid_element(i)) {                                             \
+      auto xy = ACC.get_multidimensional_index(i);                             \
+      uint r = row0 + uint(xy[1]);                                             \
+      if (r >= count)                                                          \
+        continue;                                                              \
+      ulong index = ulong(r) * 16u + head;                                     \
+      if (split)                                                               \
+        index = index * p[4] + g.z;                                            \
+      partial[index * 258u + ch_base + (T_IDX) * 32u + uint(xy[0])] = ACC[i];  \
+    }
+  STORE_OUT(0u, out0)
+  STORE_OUT(1u, out1)
+  STORE_OUT(2u, out2)
+  STORE_OUT(3u, out3)
+#undef STORE_OUT
+
+  if (side == 0u && lane < 16u) {
+    uint r = row0 + lane;
+    if (r < count) {
+      ulong index = ulong(r) * 16u + head;
+      if (split)
+        index = index * p[4] + g.z;
+      device float *record = partial + index * 258u;
+      record[256] = split ? largest[lane] * 0.6931471805599453f : largest[lane];
+      record[257] = denom[lane];
+    }
+  }
+}
+
+#define DENSE_ATTENTION_LINEAR(NAME, SPLIT)                                    \
+  kernel void NAME(device const B *query, device const B *keys,                \
+                   device const B *values, device float *partial,              \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup B kv_sh[2][32 * 32];                                           \
+    threadgroup B q_sh[4][2][16 * 32];                                         \
+    threadgroup float s_sh[4][2][16 * 32];                                     \
+    dense_attention_linear<SPLIT>(query, keys, values, partial, p, g, lane,    \
+                                  sg, kv_sh, q_sh, s_sh);                      \
+  }
+DENSE_ATTENTION_LINEAR(attention_dense_staged, false)
+DENSE_ATTENTION_LINEAR(attention_short_split, true)
+#endif
+
 #ifdef QD_MMA_TILES
 #include "attention_blocks.h"
+#ifndef QD_LINEAR_TILES
 // The buffers and records are those of the kernels below. Take ROWS blocks of
 // eight rows at a time: all 64 rows at once would spill registers on an M1.
 template <uint ROWS, uint PARTS, uint KEYS, bool split>
@@ -73,6 +270,7 @@ inline void dense_attention(device const B *query, device const B *keys,
 DENSE_ATTENTION(attention_dense_staged, 4, 2, 4, false)
 // A partition usually has at most eight rows and 32 keys.
 DENSE_ATTENTION(attention_short_split, 1, 4, 1, true)
+#endif
 #else
 // One thread holds a 2x4 patch of each 16x16 fragment: rows y and y + 8,
 // columns x to x + 3.
@@ -316,7 +514,62 @@ kernel void attention_short_split_gate(device const float *partial, device const
   }
 }
 
+#ifdef QD_LINEAR_TILES
+// Layout-independent MPP BF16 value matmul (Apple10/11+ safe).
+kernel void attention_bf16_value(device const B *probs, device const B *values,
+                                 device const B *query, device B *out,
+                                 constant uint *p [[buffer(15)]],
+                                 uint3 g [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint rows = p[0], total = p[1], capacity = p[2], head = g.y, colbase = g.x * 32u;
+  threadgroup B p_sh[16 * 16];
+  threadgroup B v_sh[16 * 32];
+  using t_p = tensor<threadgroup B, extents<int, 16, 16>, tensor_inline>;
+  using t_v = tensor<threadgroup B, extents<int, 32, 16>, tensor_inline>;
+  t_p tp(p_sh, extents<int, 16, 16>());
+  t_v tv(v_sh, extents<int, 32, 16>());
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, false, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto acc = mma.template get_destination_cooperative_tensor<t_p, t_v, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i))
+      acc[i] = 0.f;
+  for (uint block = 0; block < total; block += 16u) {
+    for (uint idx = lane; idx < 256u; idx += 32u) {
+      uint r = idx >> 4, k = idx & 15u;
+      p_sh[idx] = (r < rows && block + k < total)
+                      ? probs[(r * 16u + head) * 128u + block + k]
+                      : B(0);
+    }
+    for (uint idx = lane; idx < 512u; idx += 32u) {
+      uint kr = idx >> 5, c = idx & 31u;
+      v_sh[idx] = (block + kr < total)
+                      ? values[((head / 8u) * capacity + block + kr) * 256u + colbase + c]
+                      : B(0);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    mma.run(tp, tv, acc);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      auto xy = acc.get_multidimensional_index(i);
+      uint row = uint(xy[1]), col = colbase + uint(xy[0]);
+      if (row < rows) {
+        uint headrow = row * 16u + head;
+        out[headrow * 256u + col] =
+            B(acc[i]) * gate_probability(query[headrow * 512u + 256u + col]);
+      }
+    }
+}
+#endif
+
 #ifdef QD_MMA_TILES
+#ifndef QD_LINEAR_TILES
 // Multiply BF16 probabilities by values, 32 channels of up to 16 rows.
 kernel void attention_bf16_value(device const B *probs, device const B *values,
                                  device const B *query, device B *out,
@@ -352,6 +605,7 @@ kernel void attention_bf16_value(device const B *probs, device const B *values,
     }
   }
 }
+#endif
 
 // Attention over quantized (NVFP4, Q8_0 or K8+V4) caches with gate applied.
 template <typename KC, typename VC, uint K_BYTES, uint V_BYTES>

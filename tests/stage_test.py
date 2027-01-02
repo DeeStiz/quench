@@ -24,7 +24,7 @@ def truncated_bf16(values):
 
 
 def assert_bf16_match(actual, expected, msg=""):
-    if METALLIB.name != "stages-mma.metallib":
+    if METALLIB.name not in ("stages-mma.metallib", "stages-linear.metallib"):
         np.testing.assert_array_equal(actual, expected, msg)
         return
     a = (actual.astype(np.uint32) << 16).view(np.float32)
@@ -42,7 +42,7 @@ def assert_bf16_match(actual, expected, msg=""):
 
 
 def assert_f32_bits_match(actual, expected, msg=""):
-    if METALLIB.name != "stages-mma.metallib":
+    if METALLIB.name not in ("stages-mma.metallib", "stages-linear.metallib"):
         np.testing.assert_array_equal(actual, expected, msg)
         return
     a = actual.view(np.float32)
@@ -363,7 +363,7 @@ class StageTest(unittest.TestCase):
                     out = d.alloc(tokens * 2)
                     d.op(f"vocab_project_q6_{kernel}", [hidden, *head, out], [row, tokens], (groups, 1, 1), width)
                     d.run()
-                    if kernel == "nax":
+                    if kernel == "nax" or METALLIB.name == "stages-linear.metallib":
                         assert_bf16_match(d.read(out, (tokens,), np.uint16), expected[row])
                     else:
                         np.testing.assert_array_equal(d.read(out, (tokens,), np.uint16), expected[row])
@@ -1312,7 +1312,10 @@ class StageTest(unittest.TestCase):
         for n, a, b in zip(widths, old, new):
             expected = d.read(a, (rows, n), "uint16")
             self.assertGreater(np.unique(expected).size, 1000)
-            np.testing.assert_array_equal(d.read(b, (rows, n), "uint16"), expected)
+            if METALLIB.name == "stages-linear.metallib":
+                assert_bf16_match(d.read(b, (rows, n), "uint16"), expected)
+            else:
+                np.testing.assert_array_equal(d.read(b, (rows, n), "uint16"), expected)
 
     def test_staged_dense_attention_matches_tile_kernel(self):
         d = self.d

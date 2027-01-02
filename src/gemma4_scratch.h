@@ -9,9 +9,34 @@
 #include "gemma4_config.h"
 #include "gemma4_step.h"
 #include "gemma4_table.h"
+#include "int8_prefill.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+// Scratch for opt-in 8-bit prompt projections (int8_pack_g64 + int8_affine_q*_g64).
+// Zero when chunk < 64.
+static inline void gemma4_int8_scratch_sizes(const gemma4_config *c, uint32_t chunk,
+                                             size_t *codes, size_t *steps) {
+  if (chunk < 64u) {
+    *codes = *steps = 0;
+    return;
+  }
+  uint32_t max_d =
+      c->global_head_dim > c->head_dim ? c->global_head_dim : c->head_dim;
+  uint32_t max_k = c->hidden;
+  uint32_t max_q = c->heads * max_d;
+  uint32_t max_ff = gemma4_max_ff(c);
+  if (max_q > max_k)
+    max_k = max_q;
+  if (max_ff > max_k)
+    max_k = max_ff;
+  if (c->layer_inputs > max_k)
+    max_k = c->layer_inputs;
+  max_k = (max_k + 63u) & ~63u;
+  *codes = (size_t)qd_int8_code_bytes(max_k, chunk);
+  *steps = (size_t)qd_int8_step_bytes_g64(max_k, chunk);
+}
 
 enum {
   GEMMA4_PARTS = 256,              // split-K parts of a global attention step

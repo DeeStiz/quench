@@ -125,8 +125,11 @@ int main(void) {
           step(rows[r], logits);
           for (uint32_t i = 0; !t && i < count; ++i)
             assert(!strstr(ops[i].kernel, "ggml") && strcmp(ops[i].kernel, "ink_softcap"));
-          if (!t)
+          if (!t) {
+            assert(find("ink_moe_combine_sconv") == 9 && !find("ink_moe_combine_slots"));
+            assert(find("ink_attn_res_norm3") == 2); // visits 2 (layer 2, pass 0) and 8 (layer 5)
             continue;
+          }
           // One of each per visit, and the soft cap after the head.
           snprintf(name, sizeof name, rows[r] <= 8 ? "ggml_expert_glu_%s" : "affine_staged_%s_glu_dual32_softcap",
                    packed);

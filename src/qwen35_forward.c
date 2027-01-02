@@ -3,6 +3,7 @@
 #include "affine_format.h"
 #include "checkpoint.h"
 #include "exl3.h"
+#include "int8_prefill.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -50,13 +51,43 @@ static uint32_t key_heads(const q35_config *c) {
   return c->k_heads | (c->tiled_heads ? QD_TILED_HEADS : 0);
 }
 
+typedef struct {
+  uint32_t codes, steps, coded;
+} q35_i8;
+
+static void i8_emit(qd_graph *g, const qd_op *op, const uint32_t *bufs) {
+  qd_emit(g, op->kernel, bufs, op->count, op->params, 3, op->groups[0],
+          op->groups[1], op->groups[2], op->width);
+}
+
+static void i8_pack(qd_graph *g, q35_i8 *i8, uint32_t x, uint32_t K, uint32_t rows) {
+  if (i8->coded == x)
+    return;
+  qd_op op = {0};
+  qd_int8_pack_g64(K, rows, &op);
+  i8_emit(g, &op, (const uint32_t[]){x, i8->codes, i8->steps});
+  i8->coded = x;
+}
+
+static int i8_ok(const q35_i8 *i8, qd_matrix w, uint32_t K, uint32_t N, uint32_t rows) {
+  return i8 && i8->codes && (w.bits == 4u || w.bits == 8u) && w.group == 64u &&
+         qd_int8_fits_g64(K, N, rows);
+}
+
 // y[rows, N] = x[rows, K] . W^T, through the matrix units for a wide enough
 // prefill chunk or a 6..16-row DFlash2 verify block.
-static void project(const q35_forward *f, qd_graph *g, uint32_t x,
+static void project(const q35_forward *f, qd_graph *g, q35_i8 *i8, uint32_t x,
                     qd_matrix w, uint32_t y, uint32_t K, uint32_t N,
                     uint32_t rows) {
   if (f->c.exl3) {
     qd_exl3_project(g, w, x, y, K, N, rows, f->exl3_input, f->exl3_product);
+    return;
+  }
+  if (i8_ok(i8, w, K, N, rows)) {
+    i8_pack(g, i8, x, K, rows);
+    qd_op op = {0};
+    qd_int8_affine_g64(K, N, rows, w.bits, 0, &op);
+    i8_emit(g, &op, (const uint32_t[]){i8->codes, w.weight, w.scales, w.biases, y, i8->steps});
     return;
   }
   if (f->matrix_prefill && rows > QD_AFFINE_ROWS && rows <= 16u && w.bits) {
@@ -75,7 +106,7 @@ static void project(const q35_forward *f, qd_graph *g, uint32_t x,
     qd_matrix_project(g, x, w, y, K, N, rows, 0, N, 0);
 }
 
-static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
+static uint32_t mixer_linear(q35_forward *f, qd_graph *g, q35_i8 *i8, uint32_t hn,
                              const q35_layer *L, const q35_state *S,
                              uint32_t rows, int verify) {
   const q35_config *c = &f->c;
@@ -102,21 +133,23 @@ static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
   uint32_t y = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t gn = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
+  if (i8)
+    i8->coded = 0;
   if (f->fused_qkvz) {
     uint32_t qkvz = scratch_alloc(f, (uint64_t)rows * (cd + vd) * 2);
-    project(f, g, hn, L->qkvz, qkvz, H, cd + vd, rows);
+    project(f, g, i8, hn, L->qkvz, qkvz, H, cd + vd, rows);
     qd_op_split_qkvz(g, qkvz, qkv, z, c->k_heads, Hv, c->k_dim, c->v_dim, rows);
   } else {
-    project(f, g, hn, L->qkv, qkv, H, cd, rows);
-    project(f, g, hn, L->z, z, H, vd, rows);
+    project(f, g, i8, hn, L->qkv, qkv, H, cd, rows);
+    project(f, g, i8, hn, L->z, z, H, vd, rows);
   }
   if (f->fused_ba) {
     uint32_t ba = scratch_alloc(f, (uint64_t)rows * 2u * Hv * 2);
-    project(f, g, hn, L->ba, ba, H, 2u * Hv, rows);
+    project(f, g, i8, hn, L->ba, ba, H, 2u * Hv, rows);
     qd_op_split_ba(g, ba, b, a, c->k_heads, Hv, rows);
   } else {
-    project(f, g, hn, L->a, a, H, Hv, rows);
-    project(f, g, hn, L->b, b, H, Hv, rows);
+    project(f, g, i8, hn, L->a, a, H, Hv, rows);
+    project(f, g, i8, hn, L->b, b, H, Hv, rows);
   }
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
   if (verify && f->step && rows <= QD_STEP_ROWS) {
@@ -135,7 +168,9 @@ static uint32_t mixer_linear(q35_forward *f, qd_graph *g, uint32_t hn,
     }
     qd_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
   }
-  project(f, g, gn, L->out, r, vd, H, rows);
+  if (i8)
+    i8->coded = 0;
+  project(f, g, i8, gn, L->out, r, vd, H, rows);
   return r;
 }
 
@@ -192,7 +227,7 @@ static uint32_t attend(q35_forward *f, qd_graph *g, const q35_layer *L,
   return ga;
 }
 
-static uint32_t mixer_attention(q35_forward *f, qd_graph *g, uint32_t hn,
+static uint32_t mixer_attention(q35_forward *f, qd_graph *g, q35_i8 *i8, uint32_t hn,
                                 const q35_layer *L, const q35_state *S,
                                 uint32_t start, uint32_t rows, int verify) {
   const q35_config *c = &f->c;
@@ -201,10 +236,15 @@ static uint32_t mixer_attention(q35_forward *f, qd_graph *g, uint32_t hn,
   uint32_t k = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t v = scratch_alloc(f, (uint64_t)rows * KV * 2);
   uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
-  project(f, g, hn, L->q, qp, H, 2 * Q, rows);
-  project(f, g, hn, L->k, k, H, KV, rows);
-  project(f, g, hn, L->v, v, H, KV, rows);
-  project(f, g, attend(f, g, L, S, qp, k, v, start, rows, verify), L->o, r, Q, H, rows);
+  if (i8)
+    i8->coded = 0;
+  project(f, g, i8, hn, L->q, qp, H, 2 * Q, rows);
+  project(f, g, i8, hn, L->k, k, H, KV, rows);
+  project(f, g, i8, hn, L->v, v, H, KV, rows);
+  uint32_t ga = attend(f, g, L, S, qp, k, v, start, rows, verify);
+  if (i8)
+    i8->coded = 0;
+  project(f, g, i8, ga, L->o, r, Q, H, rows);
   return r;
 }
 
@@ -532,6 +572,18 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     write = scratch_alloc(f, (uint64_t)rows * H * 2);
   }
   uint32_t drafts = f->draft ? block_draft_taps(f->draft, &g, &f->scratch, rows) : 0;
+  q35_i8 i8 = {0};
+  if (f->int8_prefill && !c->exl3 && !verify && rows >= 64u) {
+    uint32_t vd = q35_value_dim(c), Q = c->n_heads * c->head_dim;
+    uint32_t max_k = H > vd ? H : vd;
+    if (Q > max_k)
+      max_k = Q;
+    if (I > max_k)
+      max_k = I;
+    i8.codes = scratch_alloc(f, qd_int8_code_bytes(max_k, rows));
+    i8.steps = scratch_alloc(f, qd_int8_step_bytes_g64(max_k, rows));
+  }
+  q35_i8 *i8p = i8.codes ? &i8 : NULL;
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, xa, start, rows))
     return -1;
@@ -556,7 +608,9 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
       uint32_t proj = f->dummy, nx = x == xa ? xb : xa;
       if (d == 0) {
         proj = scratch_alloc(f, (uint64_t)rows * H * 2);
-        project(f, &g, x, f->loop_proj, proj, H, H, rows);
+        if (i8p)
+          i8p->coded = 0;
+        project(f, &g, i8p, x, f->loop_proj, proj, H, H, rows);
       }
       qd_op_loop_boundary(&g, x, proj, write, f->loop_initial, f->loop_scale,
                           f->loop_decay, nx, H, d == 0, f->loop.ortho, start,
@@ -566,8 +620,8 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     }
     if (!normed)
       qd_op_rmsnorm(&g, x, L->in_norm, hn, H, eps, nf, rows, 1, H, 0, H, 0);
-    uint32_t r = c->kind[l] == 'L' ? mixer_linear(f, &g, hn, L, S, rows, verify)
-                                   : mixer_attention(f, &g, hn, L, S, start,
+    uint32_t r = c->kind[l] == 'L' ? mixer_linear(f, &g, i8p, hn, L, S, rows, verify)
+                                   : mixer_attention(f, &g, i8p, hn, L, S, start,
                                                      rows, verify);
     uint32_t h = x == xa ? xb : xa;
     uint32_t hn2 = scratch_alloc(f, (uint64_t)rows * H * 2);
@@ -577,13 +631,30 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t upb = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2);
-    if (c->exl3 || !f->matrix_prefill ||
-        qd_glu_staged(&g, hn2, L->gate, L->up, act, H, I, rows)) {
-      project(f, &g, hn2, L->gate, gate, H, I, rows);
-      project(f, &g, hn2, L->up, upb, H, I, rows);
+    if (i8p)
+      i8p->coded = 0;
+    if (i8_ok(i8p, L->gate, H, I, rows) && i8_ok(i8p, L->up, H, I, rows) &&
+        L->gate.bits == 4u && L->up.bits == 4u) {
+      i8_pack(&g, i8p, hn2, H, rows);
+      qd_op op = {0};
+      qd_int8_affine_g64(H, I, rows, 4u, 0, &op);
+      i8_emit(&g, &op,
+              (const uint32_t[]){i8p->codes, L->gate.weight, L->gate.scales, L->gate.biases, act,
+                                 i8p->steps});
+      qd_int8_affine_g64_swiglu(H, I, rows, 0, &op);
+      i8_emit(&g, &op,
+              (const uint32_t[]){i8p->codes, L->up.weight, L->up.scales, L->up.biases, act,
+                                 i8p->steps});
+    } else if (c->exl3 || i8_ok(i8p, L->gate, H, I, rows) || i8_ok(i8p, L->up, H, I, rows) ||
+               !f->matrix_prefill ||
+               qd_glu_staged(&g, hn2, L->gate, L->up, act, H, I, rows)) {
+      project(f, &g, i8p, hn2, L->gate, gate, H, I, rows);
+      project(f, &g, i8p, hn2, L->up, upb, H, I, rows);
       qd_op_swiglu(&g, gate, upb, act, rows * I);
     }
-    project(f, &g, act, L->down, down, I, H, rows);
+    if (i8p)
+      i8p->coded = 0;
+    project(f, &g, i8p, act, L->down, down, I, H, rows);
     // Residual add fused with the next layer's input norm, unless the loop
     // boundary or the head comes next.
     int routed = f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
@@ -593,7 +664,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     if (c->experts) {
       uint32_t score = scratch_alloc(f, (uint64_t)rows * 2u);
       if (c->exl3)
-        project(f, &g, hn2, L->shared_gate, score, H, 1, rows);
+        project(f, &g, NULL, hn2, L->shared_gate, score, H, 1, rows);
       else
         qd_matrix_linear(&g, hn2, L->shared_gate, score, H, 1, rows);
       if (f->split) {
@@ -629,7 +700,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     qd_op_rmsnorm(&g, x, f->norm_f, normed, H, eps, nf, rows, 1, H, 0, H, 0);
     uint32_t V = c->vocab;
     if (c->exl3 || tile_verify)
-      project(f, &g, normed, f->head, f->logits, H, V, rows);
+      project(f, &g, NULL, normed, f->head, f->logits, H, V, rows);
     else
       qd_matrix_linear(&g, normed, f->head, f->logits, H, V, rows);
     verify_argmax(f, &g, rows);
@@ -644,7 +715,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     // A trellis head computes whole tiles. The bitmap filters the full
     // result for both restricted greedy decoding and sampling.
     if (c->exl3)
-      project(f, &g, normed_last, f->head, f->logits, H, V, 1);
+      project(f, &g, NULL, normed_last, f->head, f->logits, H, V, 1);
     else if (f->allow_count)
       head_ranges(f, &g, normed_last);
     else

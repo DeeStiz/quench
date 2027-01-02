@@ -422,10 +422,14 @@ int main(void) {
   assert(memcmp(k_v1, k_flag, 32) != 0);
   fp = fopen(adapter, "wb");
   assert(fp && fputs("v2-longer", fp) >= 0 && fclose(fp) == 0);
-  // So must the prefill route: its states round differently.
-  uint8_t k_route[32];
+  // So must the prefill route and INT8 prefill mode: their states round differently.
+  uint8_t k_route[32], k_i8_row[32], k_i8_mx[32];
   assert(!qd_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 1, 4096, 512, k_route));
   assert(memcmp(k_route, k_v1, 32));
+  assert(!qd_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 2, 4096, 512, k_i8_row));
+  assert(!qd_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 3, 4096, 512, k_i8_mx));
+  assert(memcmp(k_i8_row, k_v1, 32) && memcmp(k_i8_mx, k_route, 32) &&
+         memcmp(k_i8_row, k_i8_mx, 32));
   assert(!qd_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 0, 4096, 512, k_v2));
   assert(memcmp(k_v1, k_v2, 32) != 0);
   assert(!unlink(adapter) && !rmdir(side) && !unlink(shard) && !unlink(lib) &&

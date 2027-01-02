@@ -97,15 +97,16 @@ class ServerPlan(unittest.TestCase):
         glimmer = self.root / "glimmer"
         mp.write_model(glimmer, mp.GLIMMER, mp.TENSORS)
         mac = ("--memory-gib", 512, "--gpu-family", 10)
-        plain = cli(glimmer, *mac)["scratch"]
-        self.assertEqual(cli(glimmer, "--prefill", "bf16", *mac)["scratch"], plain)
-        self.assertGreater(cli(glimmer, "--prefill", "int8", *mac)["scratch"], plain)
+        for model in (glimmer, self.q35):
+            plain = cli(model, *mac)["scratch"]
+            self.assertEqual(cli(model, "--prefill", "bf16", *mac)["scratch"], plain)
+            self.assertGreater(cli(model, "--prefill", "int8", *mac)["scratch"], plain)
         # The planner refuses a family without the kernels. The server clears a
         # server-wide choice before it plans one (test_prefill_needs_the_kernels).
-        plan = cli(self.q35, "--prefill", "int8", *mac)
+        plan = cli(self.nem, "--prefill", "int8", *mac)
         self.assertNotIn("scratch", plan)
         self.assertIn("no 8-bit prompt processing", json.dumps(plan))
-        self.assertEqual(cli(self.q35, "--prefill", "bf16", *mac), cli(self.q35, *mac))
+        self.assertEqual(cli(self.nem, "--prefill", "bf16", *mac), cli(self.nem, *mac))
 
     def test_explicit_capacity_that_cannot_fit(self):
         mac = ("--memory-gib", 4)
@@ -413,7 +414,7 @@ class ServerPlanFlag(unittest.TestCase):
         glimmer = self.root / "glimmer"
         mp.write_model(glimmer, mp.GLIMMER, mp.TENSORS)
         mac = ("--plan", "--plan-memory-gib", 512, "--plan-gpu-family", 10)
-        both = (glimmer, "--model-name", "main", "--alt-model", f"side={self.q35}", *mac)
+        both = (glimmer, "--model-name", "main", "--alt-model", f"side={self.nem}", *mac)
         plain, r = self.server(*both)
         self.assertEqual(r.returncode, 0, r.stderr)
         # A server-wide choice passes over an alternate without them.
@@ -422,7 +423,7 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertGreater(fast["models"][0]["scratch"], plain["models"][0]["scratch"])
         self.assertEqual(fast["models"][1], plain["models"][1])
         # Naming it, or serving it first, is refused before anything loads.
-        for args in ((*both, "--prefill", "side=int8"), (self.q35, "--prefill", "int8", *mac)):
+        for args in ((*both, "--prefill", "side=int8"), (self.nem, "--prefill", "int8", *mac)):
             _, r = self.server(*args)
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("has no 8-bit prompt processing (use --prefill bf16)", r.stderr)

@@ -189,8 +189,10 @@ static void emit_embed(builder *b, uint32_t ids, const nh_q4 *w, uint32_t out,
 }
 
 // y[rows, n] = x[rows, k] . W^T for 4/5/6/8-bit MLX affine, BF16 or packed GGML.
-static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
-                        uint32_t dst) {
+// When relu2 is set on 4-bit g64 small batches (rows <= 8), ink_affine_q4_r*
+// fuses bit-exact relu2(B(v)) via negative p[2], avoiding a separate nh_relu2.
+static uint32_t emit_q4_act(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
+                            uint32_t dst, int relu2) {
   nh_graph *g = b->g;
   uint32_t padded = tile_rows(rows);
   uint32_t y = dst ? dst : scratch_alloc(g, (uint64_t)padded * w->n * 2);
@@ -201,7 +203,8 @@ static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
           [3] = "ink_affine_q4_r3", [4] = "ink_affine_q4_r4",
           [5] = "ink_affine_q4_r5", [6] = "ink_affine_q4_r6",
           [7] = "ink_affine_q4_r7", [8] = "ink_affine_q4_r8"};
-      EMIT(b, small[rows], B(x, w->w, w->s, w->b, y), P(w->k, w->n, 0),
+      EMIT(b, small[rows], B(x, w->w, w->s, w->b, y),
+           P(w->k, w->n, relu2 ? f32_bits(-1.0f) : 0u),
            (w->n + 3u) / 4u, 1, 1, 128);
     } else {
       EMIT(b, "affine_staged_q4", B(x, w->w, w->s, w->b, y, g->dummy, g->dummy),
@@ -221,6 +224,11 @@ static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
   if (lg.failed)
     b->failed = 1;
   return y;
+}
+
+static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
+                        uint32_t dst) {
+  return emit_q4_act(b, x, w, rows, dst, 0);
 }
 
 static const char *moe_staged_kernel(uint32_t bits) {
@@ -318,9 +326,17 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
     g->expert_runs = scratch_alloc(g, (uint64_t)(max_bound + 1u) * 4u);
   }
   qd_scratch_save(&g->scratch);
-  emit_embed(&b, g->io_ids, &g->embed, xa, H, rows);
-  EMIT(&b, "nh_rmsnorm", B(xa, g->layer[0].norm, ha), P(H, eps, 0, 0), 1, rows,
-       1, 256);
+  if (g->embed.bits == 4u && (!g->embed.group || g->embed.group == 64u) &&
+      H <= 4096u) {
+    EMIT(&b, "nh_embed_q4_norm",
+         B(g->io_ids, g->embed.w, g->embed.s, g->embed.b, g->layer[0].norm, xa,
+           ha),
+         P(H, eps), 1, rows, 1, 256);
+  } else {
+    emit_embed(&b, g->io_ids, &g->embed, xa, H, rows);
+    EMIT(&b, "nh_rmsnorm", B(xa, g->layer[0].norm, ha), P(H, eps, 0, 0), 1,
+         rows, 1, 256);
+  }
   uint32_t x = xa, h = ha;
   uint32_t moe_idx = 0;
 
@@ -464,32 +480,37 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
              P(mi, I, K, slot_elems), mi / 4u, rows, 1, 128);
       }
       uint32_t routed = c->moe_latent ? emit_q4(&b, routed_in, &L->latent_up, rows, 0) : routed_in;
-      uint32_t up = emit_q4(&b, h, &L->sh_up, rows, 0);
-      uint32_t act = scratch_alloc(g, (uint64_t)padded * SI * 2);
-      EMIT(&b, "nh_relu2", B(up, act), P(rows * SI),
-           elementwise_groups(rows * SI), 1, 1, 256);
+      int fuse_sh = rows <= 8u && L->sh_up.bits == 4u &&
+                    (!L->sh_up.group || L->sh_up.group == 64u);
+      uint32_t act;
+      if (fuse_sh) {
+        act = emit_q4_act(&b, h, &L->sh_up, rows, 0, 1);
+      } else {
+        uint32_t up = emit_q4(&b, h, &L->sh_up, rows, 0);
+        act = scratch_alloc(g, (uint64_t)padded * SI * 2);
+        EMIT(&b, "nh_relu2", B(up, act), P(rows * SI),
+             elementwise_groups(rows * SI), 1, 1, 256);
+      }
       mix = routed;
       extra = emit_q4(&b, act, &L->sh_down, rows, 0);
       has_extra = 1;
       ++moe_idx;
     }
-    // Residual add fused with the next block's norm (none after the last).
+    // Residual add fused with the next block's norm (or final norm for decode/verify).
     uint32_t next = x == xa ? xb : xa, hn = h == ha ? hb : ha;
     int last = l + 1 == c->layers;
+    int do_norm = !last || (logits && (verify || rows == 1u));
     EMIT(&b, "nh_add_norm",
          B(x, mix, extra, last ? g->norm_f : g->layer[l + 1].norm, next, hn),
-         P(H, eps, has_extra, (uint32_t)!last), 1, rows, 1, 256);
+         P(H, eps, has_extra, (uint32_t)do_norm), 1, rows, 1, 256);
     x = next;
     h = hn;
   }
 
   if (verify && !b.failed) {
-    // Every row through the norm, head and argmax of a one-row step; each
-    // kernel computes a row independently of the others.
+    // Final norm was fused into the last layer's nh_add_norm (in h).
     qd_scratch_restore(&g->scratch);
-    uint32_t normed = scratch_alloc(g, (uint64_t)rows * H * 2);
-    EMIT(&b, "nh_rmsnorm", B(x, g->norm_f, normed), P(H, eps, 0, 0), 1, rows, 1, 256);
-    emit_q4(&b, normed, &g->head, rows, g->logits);
+    emit_q4(&b, h, &g->head, rows, g->logits);
     uint32_t V = c->vocab;
     EMIT(&b, "vocab_argmax_rows_p1", B(g->logits, g->row_vals, g->row_ids), P(V, 64), 64,
          rows, 1, 256);
@@ -497,9 +518,12 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
          rows, 1, 64);
   } else if (logits && !b.failed) {
     qd_scratch_restore(&g->scratch);
-    uint32_t normed = scratch_alloc(g, (uint64_t)H * 2);
-    EMIT(&b, "nh_rmsnorm", B(x, g->norm_f, normed), P(H, eps, rows - 1u, 0), 1,
-         1, 1, 256);
+    uint32_t normed = h;
+    if (rows > 1u) {
+      normed = scratch_alloc(g, (uint64_t)H * 2);
+      EMIT(&b, "nh_rmsnorm", B(x, g->norm_f, normed), P(H, eps, rows - 1u, 0), 1,
+           1, 1, 256);
+    }
     emit_q4(&b, normed, &g->head, 1, g->logits);
     uint32_t V = c->vocab, blocks = (V + 255u) / 256u;
     EMIT(&b, "vocab_argmax", B(g->logits, g->dummy, g->winners), P(V, blocks, 0),

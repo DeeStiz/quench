@@ -17,6 +17,7 @@
 #include "gemma4_table.h"
 #include "graph_cache.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "logit_sampler.h"
 #include "layer_ops.h"
 #include "park_store.h"
@@ -72,7 +73,9 @@ typedef struct {
   uint16_t *saved;
   uint32_t ids, x, hidden, q, k, v, qr, kr, vr, context, update, gate, up, last,
       logits, pairs, token, partial, squares, update_squares;
+  uint32_t i8_codes, i8_steps;
   int steps; // decode steps take the kernels of gemma4_step.c
+  int int8_prefill; // opt-in 8-bit prompt projections (--prefill int8)
   uint64_t scratch;
   int opened, failed;
   double bind_s, prewarm_s, gpu_s, *times;
@@ -160,6 +163,20 @@ static int state(gemma *e, uint64_t limit) {
   if (c->enable_moe && gemma4_moe_alloc(c, e->work_rows, &e->moe, &e->scratch,
                                         limit, e->error, sizeof e->error))
     return -1;
+  if (e->int8_prefill) {
+    size_t i8_c = 0, i8_s = 0;
+    gemma4_int8_scratch_sizes(c, e->work_rows, &i8_c, &i8_s);
+    if (i8_c && i8_s) {
+      e->scratch += i8_c + i8_s;
+      if (e->scratch > limit)
+        return fail(e, "Gemma scratch limit exceeded");
+      int hc = stage_buffer(i8_c), hs = stage_buffer(i8_s);
+      if (hc < 0 || hs < 0)
+        return fail(e, "Gemma int8 scratch allocation failed");
+      e->i8_codes = (uint32_t)hc;
+      e->i8_steps = (uint32_t)hs;
+    }
+  }
   return 0;
 }
 
@@ -178,7 +195,37 @@ static int state(gemma *e, uint64_t limit) {
 // bit for bit. Verification of 16 or more rows takes it too, as
 // gemma4_project() does. All layers or none: the unfused path writes the up
 // buffer the fused one reads its row map from.
-static int fused_geglu(uint32_t m) { return m >= 16; }
+static int fused_geglu(const gemma *e, uint32_t m) {
+  return m >= 16 && !(e->int8_prefill && e->i8_codes && m >= 64u);
+}
+
+static int gemma4_i8_fits(const gemma *e, qd_matrix w, uint32_t k, uint32_t n,
+                          uint32_t m) {
+  return e->int8_prefill && e->i8_codes &&
+         (w.bits == 4u || w.bits == 8u) && w.group == 64u &&
+         qd_int8_fits_g64(k, n, m);
+}
+
+static void gemma4_project_i8(qd_graph *g, const gemma *e, uint32_t *coded,
+                              uint32_t x, qd_matrix w, uint32_t y, uint32_t k,
+                              uint32_t n, uint32_t m) {
+  if (gemma4_i8_fits(e, w, k, n, m)) {
+    qd_op op = {0};
+    if (*coded != x) {
+      qd_int8_pack_g64(k, m, &op);
+      qd_emit(g, op.kernel, B(x, e->i8_codes, e->i8_steps), op.count, op.params,
+              3, op.groups[0], op.groups[1], op.groups[2], op.width);
+      *coded = x;
+    }
+    qd_int8_affine_g64(k, n, m, w.bits, 0, &op);
+    qd_emit(g, op.kernel,
+            B(e->i8_codes, w.weight, w.scales, w.biases, y, e->i8_steps),
+            op.count, op.params, 3, op.groups[0], op.groups[1], op.groups[2],
+            op.width);
+    return;
+  }
+  gemma4_project(g, x, w, y, k, n, m);
+}
 
 // Every ID is below the vocabulary size (run checks them).
 static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
@@ -192,7 +239,7 @@ static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
   // leave the up buffer unused, so it holds the identity map, padded rows
   // included (unfused steps overwrite it).
   uint32_t rows = (m + 15u) & ~15u;
-  if (fused_geglu(m)) {
+  if (fused_geglu(e, m)) {
     uint32_t *map = stage_data(e->up);
     for (uint32_t r = 0; r < rows; r++)
       map[r] = r;
@@ -278,7 +325,8 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   const gemma4_config *c = &e->cfg;
   uint32_t H = c->hidden, V = c->vocab, L = c->layers, HEADS = c->heads,
            P = c->layer_inputs;
-  int fuse = fused_geglu(m);
+  int fuse = fused_geglu(e, m);
+  uint32_t coded = 0;
   // With a draft model, checked rows get the runs of a row on its own.
   uint32_t sharing = e->drafter && head > 1u ? 1u : m;
   qd_graph g = {.ops = e->ops,
@@ -289,7 +337,9 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
   EMIT("gemma_embed_scale", B(e->x, e->ids),
        B(m * H, H, qd_f32_bits(c->embed_scale)), up_div(m * H, 256u), 1);
   if (P) {
-    gemma4_project(&g, e->x, e->roles.input_proj, e->in.inputs, H, L * P, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->x, e->roles.input_proj, e->in.inputs, H,
+                      L * P, m);
     gemma4_layer_inputs(&g, c, &e->roles, &e->in, e->gate, m);
   }
   uint32_t eps_bits = qd_f32_bits(c->rms_eps);
@@ -301,11 +351,12 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     uint32_t heads = is_full ? c->global_kv_heads : c->kv_heads;
     uint32_t FF = gemma4_ff(c, i);
     uint32_t kv = d * heads;
-    gemma4_project(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->hidden, l->q, e->q, H, HEADS * d, m);
     if (gemma4_owns_kv(c, i)) {
-      gemma4_project(&g, e->hidden, l->k, e->k, H, kv, m);
+      gemma4_project_i8(&g, e, &coded, e->hidden, l->k, e->k, H, kv, m);
       if (values)
-        gemma4_project(&g, e->hidden, l->v, e->v, H, kv, m);
+        gemma4_project_i8(&g, e, &coded, e->hidden, l->v, e->v, H, kv, m);
     }
     NORM(e->q, l->qn, e->qr, d, HEADS, 1, 0);
     if (gemma4_owns_kv(c, i)) {
@@ -356,19 +407,22 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
               B(pos, m, l->slots, HEADS, heads), 5, HEADS, (m + 15) / 16, 1,
               d / 4);
     }
-    gemma4_project(&g, e->context, l->o, e->update, HEADS * d, H, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->context, l->o, e->update, HEADS * d, H, m);
     EMIT("gemma_post_norm_residual",
          B(e->update, l->post, l->scalar, l->pre_ff, e->x, e->hidden),
          B(H, eps_bits, 0u, 1u), 1, m);
     if (fuse) {
       gemma4_geglu(&g, e->hidden, l->gate, l->up, e->gate, e->up, H, FF, m);
     } else {
-      gemma4_project(&g, e->hidden, l->gate, e->gate, H, FF, m);
-      gemma4_project(&g, e->hidden, l->up, e->up, H, FF, m);
+      coded = 0;
+      gemma4_project_i8(&g, e, &coded, e->hidden, l->gate, e->gate, H, FF, m);
+      gemma4_project_i8(&g, e, &coded, e->hidden, l->up, e->up, H, FF, m);
       EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), up_div(m * FF, 256u),
            1);
     }
-    gemma4_project(&g, e->gate, l->down, e->update, FF, H, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->gate, l->down, e->update, FF, H, m);
     if (c->enable_moe) {
       NORM(e->update, l->moe.post_ff1, e->hidden, H, 1, 0, 0);
       gemma4_moe_emit(&g, c, &l->moe, &e->moe, e->x, e->hidden, e->update, m,
@@ -385,9 +439,11 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     EMIT("gemma_post_norm_residual",
          B(e->update, l->post_ff, l->scalar, l->post_ff, e->x, e->hidden),
          B(H, eps_bits, 0u, 0u), 1, m);
-    gemma4_project(&g, e->x, l->input_gate, e->gate, H, P, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->x, l->input_gate, e->gate, H, P, m);
     gemma4_input_glu(&g, c, e->gate, e->in.inputs, i, m);
-    gemma4_project(&g, e->gate, l->input_proj, e->update, P, H, m);
+    coded = 0;
+    gemma4_project_i8(&g, e, &coded, e->gate, l->input_proj, e->update, P, H, m);
     EMIT("gemma_post_norm_residual",
          B(e->update, l->post_input, l->scalar, next_w, e->x, e->hidden),
          B(H, eps_bits, 1u, do_next), 1, m);
@@ -997,6 +1053,12 @@ static int prewarm(gemma *e) {
       count += k == count;
     }
   }
+  if (e->int8_prefill) {
+    uint32_t ni = 0;
+    const char *const *int8_k = qd_int8_kernels(&ni);
+    if (stage_compile_pipelines(int8_k, ni))
+      return fail(e, "cannot prewarm Gemma int8 pipelines");
+  }
   if (stage_compile_pipelines(names, count) || stage_warm_residency() < 0)
     return fail(e, "cannot prewarm Gemma pipelines");
   return 0;
@@ -1193,8 +1255,11 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     fail(e, "Gemma 4 disk prefix reuse requires a directory, a disk budget and host parking");
     goto bad;
   }
+  e->int8_prefill = qd_int8_prefill((qd_prefill)o->prefill, &hw, NULL, 0);
   uint8_t disk_key[32] = {0};
-  if (disk && gemma4_park_disk_key(dir, lib, e->cap, key_rows, disk_key)) {
+  if (disk &&
+      gemma4_park_disk_key_mode(dir, lib, e->int8_prefill, e->cap, key_rows,
+                                disk_key)) {
     fail(e, "cannot identify files for Gemma 4 disk prefix reuse");
     goto bad;
   }
@@ -1209,7 +1274,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   if (!e->ck || gemma4_table_format(&e->cfg, e->ck, e->error, sizeof e->error) ||
       gemma4_validate_checkpoint(&e->cfg, e->ck, e->error, sizeof e->error))
     goto bad;
-  if (gemma4_ops_register() || gemma4_step_register() ||
+  if (gemma4_ops_register() || gemma4_step_register() || qd_int8_register() ||
       qd_register_signatures(signatures,
                              sizeof signatures / sizeof *signatures) ||
       (e->cfg.enable_moe && gemma4_moe_register())) {
@@ -1244,7 +1309,9 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
   if (disk) {
     uint8_t check[32];
-    if (!e->park || gemma4_park_disk_key(dir, lib, e->cap, key_rows, check) ||
+    if (!e->park ||
+        gemma4_park_disk_key_mode(dir, lib, e->int8_prefill, e->cap, key_rows,
+                                  check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(e, "cannot establish a stable Gemma 4 prefix cache");
       goto bad;
@@ -1289,6 +1356,9 @@ static const char *draft_mode(const qd_adapter *a) {
   const gemma *e = (const gemma *)a;
   return e->drafter ? "mtp" : e->gram ? "copy" : "none";
 }
+static const char *prefill_mode(const qd_adapter *a) {
+  return ((const gemma *)a)->int8_prefill ? "int8" : "bf16";
+}
 
 static uint32_t shed_parked(qd_adapter *a, int level, uint64_t *freed) {
   return gemma4_park_shed(((gemma *)a)->park, level, freed);
@@ -1296,6 +1366,7 @@ static uint32_t shed_parked(qd_adapter *a, int level, uint64_t *freed) {
 
 const qd_adapter_ops qd_gemma4_adapter_ops = {
     .draft_mode = draft_mode,
+    .prefill = prefill_mode,
     .arch = QD_ARCH_GEMMA4,
     .name = "gemma4",
     .open = open_model,

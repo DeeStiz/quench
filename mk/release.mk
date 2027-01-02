@@ -22,7 +22,7 @@ RELEASE_STATIC_JANSSON ?= 1
 RELEASE_METAL41 ?= 0
 
 # The main library and the ones the engine falls back to, all rebuilt and checked.
-RELEASE_LIBRARIES := build/stages.metallib build/stages-portable.metallib build/stages-mma.metallib
+RELEASE_LIBRARIES := build/stages.metallib build/stages-portable.metallib build/stages-mma.metallib build/stages-linear.metallib
 RELEASE_METALLIBS := $(RELEASE_LIBRARIES) $(if $(filter 1,$(RELEASE_METAL41)),build/metal41/stages.metallib)
 # 1 builds an archive from uncommitted changes, whose programs report -dirty.
 RELEASE_ALLOW_DIRTY ?= 0
