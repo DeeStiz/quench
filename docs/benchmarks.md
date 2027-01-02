@@ -52,8 +52,9 @@ and [KV block selection on Llama 3.1](experiments.md#december-29-2026-old-kv-blo
 | [Qwen4 pause and resume](experiments.md#reusing-a-paused-prompt) | Reuse rose from 0 to 512 prompt IDs. Paused state grew from 73 to 135 MiB. | One latency observation per build. Other adapters and sliding-cache retries are in the report. |
 | [Lean first attempts](experiments.md#reasoning-defaults-for-lean) | Coding → Lean defaults gave Qwen4 1 → 22 of 100, Qwen3.8 0 → 2 of 8, Glimmer 0 → 1 of 4 and Gemma 0 → 0 of 20. | Different task counts. Keep [feedback retries](experiments.md#lean-proofs-with-one-retry) separate. |
 
-[Community M1 Max results](hardware.md#m1-max-reports) used 0.4.2 on a
-24-core, 64 GiB Mac. The [128 GiB planning check](experiments.md#simulated-capacity)
+[Community M1 Max results](hardware.md#m1-max-reports) include 0.4.2 on a
+24-core Mac and a [comparison of 0.5.0 and a 0.5.1 source build](experiments.md#051-on-an-m1-max)
+on a 32-core Mac. Both have 64 GiB. The [128 GiB planning check](experiments.md#simulated-capacity)
 used simulated hardware. It supplies no M2 Ultra timing.
 
 ## Comparing two Quench builds
