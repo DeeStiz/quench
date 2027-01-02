@@ -1,6 +1,27 @@
 # Experiment decisions
 
-Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
+Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). Unless a report names another Mac, measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
+
+## 0.5.1 on an M1 Max
+
+On January 2, 2027, [@gzorzi compared 0.5.0 with a 0.5.1 source build](https://github.com/DeeStiz/quench/issues/51#issuecomment-8312004132) on the [same M1 Max](#050-on-an-m1-max) (32 GPU cores, 64 GB, macOS 27.3.1). Only documentation and the release notes template [changed between the tested commit and the release](https://github.com/DeeStiz/quench/compare/d546ab6c0e55...v0.5.1). The test used `d546ab6c0e55` built with Xcode 27.3 and Metal Toolchain 27C47. It did not test the packaged binaries.
+
+**Qwen3.5-4B-4bit** (`64ac27772a3f`) read prompts 3.94–4.22× as fast at the three lengths both builds reached. **Qwen4-35B-A3B-oQ4e-MTP** (`48030b15c0f5`) changed little. At 8,192 tokens, Qwen3.5 saved 30.45 seconds before the first token and Qwen4 saved 0.024 seconds. Reply rates stayed within 1% on both models.
+
+Each pair shows 0.5.0 → 0.5.1. Both models used BF16 KV and three rounds of `quench bench` with 128-token replies. The 0.5.0 Qwen3.5 run did not reach 32,768 tokens within five minutes.
+
+| Model | Prompt tokens | First token (s) | Prompt tokens/s | Reply tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.5 | 512 | 2.196 → 0.557 | 233.1 → 919.4 | 91.75 → 91.78 |
+| Qwen3.5 | 2,048 | 9.024 → 2.203 | 226.9 → 929.8 | 89.97 → 90.28 |
+| Qwen3.5 | 8,192 | 39.895 → 9.449 | 205.3 → 867.0 | 84.82 → 84.92 |
+| Qwen3.5 | 32,768 | — → 48.594 | — → 674.3 | — → 69.35 |
+| Qwen4 | 512 | 0.974 → 0.944 | 525.7 → 542.1 | 62.50 → 62.29 |
+| Qwen4 | 2,048 | 2.991 → 2.954 | 684.7 → 693.2 | 59.56 → 59.13 |
+| Qwen4 | 8,192 | 12.119 → 12.095 | 676.0 → 677.3 | 59.23 → 58.93 |
+| Qwen4 | 32,768 | 49.016 → 49.061 | 668.5 → 667.9 | 58.30 → 58.15 |
+
+All eight 0.5.1 rows matched 128/128 tokens in the benchmark. Thermal state stayed nominal and the Mac wrote no swap. The native tile check still failed (`0x3fff`). As on 0.5.0, `quench qualify --report` succeeded with `mma` for all 14 operations. Automatic prefill stayed in BF16. The comparison covers the whole build and cannot separate the [direct 8×8 MMA changes](#direct-88-mma-across-all-portable_tiles-shaders-and-trim8-padding-skip) from changes to per-Mac tuning.
 
 ## Layout-independent linear tiles, decode fusions and 8-bit prompts for more families
 

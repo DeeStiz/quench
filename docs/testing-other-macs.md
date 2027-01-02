@@ -1,6 +1,6 @@
 # Test Quench on another Mac
 
-A test takes about 15 minutes. We have [reports from two M1 Max Macs](hardware.md#m1-max-reports) on macOS 27, including 0.5.0 on the 32-core Mac and 0.4.2 on the 24-core one. We still need reports from other M1 chips, M2 to M4, the base M5, M5 Pro and M6. A report from macOS 26 helps whatever the chip. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports.
+A test takes about 15 minutes. We have [reports from two M1 Max Macs](hardware.md#m1-max-reports) on macOS 27, including a 0.5.1 source build on the 32-core Mac and 0.4.2 on the 24-core one. We still need reports from other M1 chips, M2 to M4, the base M5, M5 Pro and M6. A report from macOS 26 helps whatever the chip. Please include [`quench check --kernels`](hardware.md#check-metal-kernels) results with new reports.
 
 You need macOS 26.2 or newer and at least 8 GB of memory.
 
