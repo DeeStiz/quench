@@ -7,6 +7,7 @@
 // copied IDs leaves it alone, and commit() then moves it over the accepted rows.
 #include "adapter.h"
 #include "dory2_graph.h"
+#include "hardware.h"
 #include "row_engine.h"
 #include "stage_device.h"
 #include "verify_width.h"
@@ -201,11 +202,14 @@ static int open_engine(dory2_engine *e, const char *directory, const char *metal
     e->run.options.capacity = limit < 32768u ? limit : 32768u;
   if (e->run.options.capacity > limit)
     return EFAIL(e, "capacity %u exceeds %u positions", e->run.options.capacity, limit);
+  qd_hardware hw = {0};
+  (void)qd_hardware_probe(&hw);
   if (!e->run.options.chunk || e->run.options.chunk > QD_MAX_CHUNK)
-    e->run.options.chunk = 2048;
+    e->run.options.chunk = qd_hardware_default_chunk(2048u, &hw);
   if (e->run.options.chunk > e->run.options.capacity)
     e->run.options.chunk = e->run.options.capacity;
   g->capacity = e->run.options.capacity;
+  g->gpu_cores = hw.gpu_cores;
   g->scratch.create = stage_scratch_buffer;
   g->scratch.lowest_handle = 1;
   g->scratch.limit = o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;

@@ -1448,24 +1448,191 @@ static void q35_close(qd_adapter *a) {
   free(e);
 }
 
+static int q35_cmp_double(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+static int q35_prefill_cache_path(const char *tiles, uint32_t gpu_cores, int create, char *path,
+                                  size_t size) {
+  char dir[1024];
+  if (!tiles || !*tiles || qd_tuning_cache_dir(dir, sizeof dir, create))
+    return -1;
+  int n = snprintf(path, size, "%s/q35-prefill-v1-%s-c%u", dir, tiles, gpu_cores);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+static int q35_read_prefill_cache(const char *metallib, uint32_t gpu_cores, int *out) {
+  char tiles[96], path[1536], buf[32];
+  if (!metallib || stage_tile_identity(metallib, tiles, sizeof tiles) < 0 ||
+      q35_prefill_cache_path(tiles, gpu_cores, 0, path, sizeof path))
+    return 0;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0)
+    return 0;
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0)
+    return 0;
+  buf[n] = 0;
+  if (!strncmp(buf, "matrix", 6)) {
+    *out = 1;
+    return 1;
+  }
+  if (!strncmp(buf, "rows", 4)) {
+    *out = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static void q35_write_prefill_cache(const char *tiles, uint32_t gpu_cores, int use_matrix) {
+  char path[1536], tmp[2048];
+  if (q35_prefill_cache_path(tiles, gpu_cores, 1, path, sizeof path))
+    return;
+  int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+  if (n <= 0 || (size_t)n >= sizeof tmp)
+    return;
+  const char *val = use_matrix ? "matrix\n" : "rows\n";
+  size_t len = strlen(val);
+  int fd = mkstemp(tmp);
+  if (fd < 0)
+    return;
+  int ok = write(fd, val, len) == (ssize_t)len && !fsync(fd);
+  if (close(fd) || !ok || rename(tmp, path))
+    unlink(tmp);
+}
+
+static float q35_bf16_to_f32(uint16_t v) {
+  uint32_t u = (uint32_t)v << 16;
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
+// Synthetic 512x2048x2048 Q4 g64 race between q35_affine_rows_q4 and
+// affine_staged_rows_q4 for pre-M5 GPUs (family < 10). Runs in its own
+// stage_open/stage_close once per GPU+metallib so zero probe buffers persist.
+static int probe_matrix_prefill(const char *metallib, uint32_t gpu_cores) {
+  int cached = 0;
+  if (q35_read_prefill_cache(metallib, gpu_cores, &cached))
+    return cached;
+  if (stage_open(metallib))
+    return 0;
+  enum { M = 512u, K = 2048u, N = 2048u, G = 64u, REPS = 7 };
+  int bx = stage_buffer((size_t)M * K * 2u);
+  int bw = stage_buffer((size_t)N * (K / 8u) * 4u);
+  int bs = stage_buffer((size_t)N * (K / G) * 2u);
+  int bb = stage_buffer((size_t)N * (K / G) * 2u);
+  int by_rows = stage_buffer((size_t)M * N * 2u);
+  int by_mat = stage_buffer((size_t)M * N * 2u);
+  int winner = 0, save_ok = 0;
+  char tiles[96] = "";
+  if (bx >= 0 && bw >= 0 && bs >= 0 && bb >= 0 && by_rows >= 0 && by_mat >= 0) {
+    uint16_t *x = stage_data((unsigned)bx);
+    uint32_t *w = stage_data((unsigned)bw);
+    uint16_t *s = stage_data((unsigned)bs);
+    uint16_t *b = stage_data((unsigned)bb);
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < (size_t)M * K; ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      x[i] = (uint16_t)(((rng >> 16) & 0x807fu) | 0x3c00u);
+    }
+    for (size_t i = 0; i < (size_t)N * (K / 8u); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      w[i] = rng;
+    }
+    for (size_t i = 0; i < (size_t)N * (K / G); ++i) {
+      s[i] = 0x3a80u; // ~0.001
+      b[i] = 0xba00u; // ~-0.0005
+    }
+    uint32_t row_ids[5] = {(uint32_t)bx, (uint32_t)bw, (uint32_t)bs, (uint32_t)bb,
+                           (uint32_t)by_rows};
+    uint32_t mat_ids[5] = {(uint32_t)bx, (uint32_t)bw, (uint32_t)bs, (uint32_t)bb,
+                           (uint32_t)by_mat};
+    uint32_t row_p[8] = {K, N, M, 0u, N, 0u, 4u, G};
+    uint32_t mat_p[8] = {K, N, M, G, N, 0u, 0u, 0u};
+    double t_rows[REPS], t_mat[REPS];
+    int ok = 1;
+    for (int r = -2; ok && r < REPS; ++r) {
+      for (int pass = 0; ok && pass < 2; ++pass) {
+        int is_mat = (pass + (r & 1)) & 1;
+        stage_truncate_ops(0);
+        int rc = is_mat ? stage_op("affine_staged_rows_q4", mat_ids, 5, mat_p, N / 64u, M / 64u,
+                                   1u, 128u)
+                        : stage_op("q35_affine_rows_q4", row_ids, 5, row_p, N / 16u, M / 8u, 1u,
+                                   128u);
+        if (rc || stage_run() < 0) {
+          ok = 0;
+          break;
+        }
+        double dt = stage_gpu_seconds();
+        if (!isfinite(dt) || dt <= 0.0) {
+          ok = 0;
+          break;
+        }
+        if (r >= 0) {
+          if (is_mat)
+            t_mat[r] = dt;
+          else
+            t_rows[r] = dt;
+        }
+      }
+    }
+    if (ok) {
+      const uint16_t *yr = stage_data((unsigned)by_rows);
+      const uint16_t *ym = stage_data((unsigned)by_mat);
+      int match = 1, nonzero = 0;
+      for (size_t i = 0; match && i < (size_t)M * N; i += 17u) {
+        float a = q35_bf16_to_f32(yr[i]), c = q35_bf16_to_f32(ym[i]);
+        if (!isfinite(a) || !isfinite(c) || fabsf(a - c) > 0.25f)
+          match = 0;
+        if (fabsf(a) > 1e-4f)
+          nonzero = 1;
+      }
+      if (match && nonzero) {
+        qsort(t_rows, REPS, sizeof *t_rows, q35_cmp_double);
+        qsort(t_mat, REPS, sizeof *t_mat, q35_cmp_double);
+        winner = t_mat[REPS / 2] < t_rows[REPS / 2] * 0.98;
+        save_ok = stage_thermal() < 2 &&
+                  !stage_live_tile_identity(metallib, tiles, sizeof tiles);
+      }
+    }
+  }
+  stage_close();
+  if (save_ok)
+    q35_write_prefill_cache(tiles, gpu_cores, winner);
+  return winner;
+}
+
 // Owned (session NULL: opens metallib) or borrowed (session: metallib unused).
 // Whether prefill takes the matrix-unit kernels: from the first GPU family
-// they were measured on (src/hardware.h), except for ACE-Music, whose
-// acceptance runs are pinned to the row kernels. QUENCH_QWEN35_PREFILL=rows
-// keeps prompts on the row kernels, so their logits do not depend on where
-// the chunks end; =matrix asks for the matrix units on any GPU.
-static int matrix_prefill(int ace) {
+// they were measured on (src/hardware.h), or auto-selected via a cached
+// microbenchmark on older Apple Silicon GPUs (family < 10), except for
+// ACE-Music, whose acceptance runs are pinned to the row kernels.
+// QUENCH_QWEN35_PREFILL=rows keeps prompts on the row kernels, so their logits
+// do not depend on where the chunks end; =matrix asks for the matrix units on
+// any GPU.
+static int matrix_prefill(int ace, const qd_hardware *hw, int probed, qd_stage_session *session,
+                          const char *metallib) {
   const char *route = getenv("QUENCH_QWEN35_PREFILL");
   if (route && !strcmp(route, "rows"))
     return 0;
   if (route && !strcmp(route, "matrix"))
     return 1;
-  qd_hardware hw;
-  qd_gpu_support support;
-  if (ace || qd_hardware_probe(&hw))
+  if (ace || !probed)
     return 0;
-  qd_hardware_support(&hw, &support);
-  return support.tuned != 0;
+  qd_gpu_support support;
+  qd_hardware_support(hw, &support);
+  if (support.tuned)
+    return 1;
+  if (support.status == QD_GPU_UNSUPPORTED || !metallib)
+    return 0;
+  if (session) {
+    int cached = 0;
+    return q35_read_prefill_cache(metallib, hw->gpu_cores, &cached) ? cached : 0;
+  }
+  return probe_matrix_prefill(metallib, hw->gpu_cores);
 }
 
 // Compile the prompt kernels of the types that a GGUF model's matrices have.
@@ -1532,6 +1699,81 @@ static qd_cost_model q35_cost_model(const q35_engine *e, const char *model, cons
   return (qd_cost_model){"qwen35", model, e->options.dflash_dir, library, e->max_drafts + 1u,
                          (uint32_t)e->f.step | ((uint32_t)e->f.matrix_prefill << 1)};
 }
+
+#ifndef Q35_DRAFT_BENCH
+static int q35_calibrate_draft_costs(q35_engine *e, const char *directory, const char *metallib,
+                                     uint32_t gpu_cores) {
+  qd_cost_model model = q35_cost_model(e, directory, metallib);
+  if (model.cap < 2u || model.cap > QD_COST_ROWS || e->options.capacity < model.cap + 2u)
+    return 0;
+  if (qd_read_cached_draft_costs(model, gpu_cores, &e->costs))
+    return 0;
+  static const uint32_t sample_widths[] = {2u, 3u, 4u, 5u, 8u};
+  uint32_t widths[8], nw = 0;
+  for (size_t i = 0; i < sizeof sample_widths / sizeof *sample_widths; ++i)
+    if (sample_widths[i] <= model.cap)
+      widths[nw++] = sample_widths[i];
+  if (!nw || widths[nw - 1u] != model.cap)
+    widths[nw++] = model.cap;
+
+  qd_draft_costs costs = {.cap = model.cap};
+  uint32_t ids[Q35_VERIFY_ROWS], proposal[BLOCK_DRAFT_ROWS], tok = 0;
+  float conf[BLOCK_DRAFT_ROWS];
+  for (uint32_t i = 0; i < Q35_VERIFY_ROWS; ++i)
+    ids[i] = i < e->f.c.vocab ? i : 0u;
+  e->f.draft = &e->draft;
+  const block_draft_runner run = {&e->f.scratch, &e->cache, e->ops, Q35_MAX_OPS,
+                                  &e->gpu_seconds, e->f.error, sizeof e->f.error};
+  double best = INFINITY;
+  int st = 0;
+  for (int r = -1; !st && r < 3; ++r) {
+    e->pos = 0;
+    double t = now();
+    st = block_draft_propose(e->f.draft, &run, 0, ids[0], e->max_drafts, proposal, conf);
+    if (!st && r >= 0)
+      best = fmin(best, (now() - t) * 1e3);
+  }
+  costs.ms[0] = best;
+  best = INFINITY;
+  for (int r = -1; !st && r < 3; ++r) {
+    e->pos = 0;
+    double t = now();
+    st = run_rows(e, ids, 1u, Q35_STEP, &tok);
+    if (!st && r >= 0)
+      best = fmin(best, (now() - t) * 1e3);
+  }
+  costs.ms[1] = best;
+  uint32_t prev_w = 0;
+  for (uint32_t wi = 0; !st && wi < nw; ++wi) {
+    uint32_t w = widths[wi];
+    best = INFINITY;
+    for (int r = -1; !st && r < 3; ++r) {
+      e->pos = 0;
+      double t = now();
+      st = run_verify(e, ids, w);
+      if (!st && r >= 0)
+        best = fmin(best, (now() - t) * 1e3);
+    }
+    costs.ms[w] = best;
+    if (!st && prev_w && w > prev_w + 1u) {
+      double lo = costs.ms[prev_w], hi = costs.ms[w], span = (double)(w - prev_w);
+      for (uint32_t m = prev_w + 1u; m < w; ++m)
+        costs.ms[m] = lo + (hi - lo) * ((double)(m - prev_w) / span);
+    }
+    prev_w = w;
+  }
+  e->f.draft = NULL;
+  e->tap_rows = 0;
+  e->gpu_seconds = 0.0;
+  reset_state(e);
+  if (!st && qd_cost_valid(&costs)) {
+    e->costs = costs;
+    if (stage_thermal() < 2)
+      (void)qd_write_cached_draft_costs(model, gpu_cores, 0, &costs);
+  }
+  return st;
+}
+#endif
 
 static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const char *directory, const char *metallib,
@@ -1633,7 +1875,10 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error,
               "%s KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
               qd_kv_display(e->f.kv_q4), e->f.c.head_dim);
-  e->f.matrix_prefill = matrix_prefill(ace);
+  qd_hardware hw = {0};
+  int probed = !qd_hardware_probe(&hw);
+  e->f.gpu_cores = hw.gpu_cores;
+  e->f.matrix_prefill = matrix_prefill(ace, &hw, probed, session, metallib);
   e->f.step = q35_forward_steps(&e->f);
   e->f.fused_qkvz = e->m.fused_qkvz;
   e->f.fused_ba = e->m.fused_ba;
@@ -1729,6 +1974,15 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     }
     e->prewarm_s = now() - tp;
   }
+#ifndef Q35_DRAFT_BENCH
+  if (drafting && !e->costs.cap && !session && metallib &&
+      (stage_routes() || (probed && !qd_hardware_is_reference_m5_max(&hw))) &&
+      q35_calibrate_draft_costs(e, directory, metallib, hw.gpu_cores)) {
+    fail(error, error_size, "%s", e->f.error);
+    q35_close((qd_adapter *)e);
+    return NULL;
+  }
+#endif
   return (qd_adapter *)e;
 }
 

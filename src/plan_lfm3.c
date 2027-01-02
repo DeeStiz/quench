@@ -71,6 +71,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   g->c = c;
   g->capacity = cap;
+  g->gpu_cores = o->gpu_cores;
   g->draft = o->dflash_dir ? &d : NULL;
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);

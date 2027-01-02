@@ -1586,9 +1586,23 @@ class Check(unittest.TestCase):
 
         if sys.platform == "darwin":
             family = plan["hardware"]["apple_family"]
+            cores = plan["hardware"]["gpu_cores"]
             self.assertGreaterEqual(family, 7)
+            self.assertGreater(cores, 0)
             self.assertNotEqual(plan["gpu"], "unchecked")
             self.assertFalse(plan["hardware"]["simulated"])
+            # QUENCH_GPU_FAMILY + QUENCH_GPU_CORES simulating a 10-core pre-M5
+            # Mac caps default prompt chunk to 512 while keeping explicit --chunk.
+            if family >= 10 and cores > 12:
+                env_low = dict(os.environ, QUENCH_GPU_FAMILY="9", QUENCH_GPU_CORES="10")
+                r_low = subprocess.run([RUNNER, "check", model, "--json"], capture_output=True,
+                                       text=True, env=env_low)
+                low = json.loads(r_low.stdout)
+                self.assertEqual(low["hardware"]["gpu_cores"], 10)
+                self.assertEqual(low["chunk"], 512)
+                r_exp = subprocess.run([RUNNER, "check", model, "--chunk", "2048", "--json"],
+                                       capture_output=True, text=True, env=env_low)
+                self.assertEqual(json.loads(r_exp.stdout)["chunk"], 2048)
             # QUENCH_GPU_FAMILY lowers the measured family (an older GPU
             # simulated on this one) and never raises it.
             old, code = simulated("6")

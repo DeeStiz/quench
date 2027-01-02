@@ -756,7 +756,7 @@ static int reopen(server *s) {
   const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
   int mtp = pol->default_mtp_depth && !m->dflash[0];
   qd_engine_options o = {.capacity = m->chosen ? m->chosen : m->cache.capacity,
-                         .chunk = pol->default_chunk,
+                         .chunk = qd_hardware_default_chunk(pol->default_chunk, &s->hardware),
                          .depth = mtp ? pol->default_mtp_depth : 0,
                          .batch_verify = pol->batch_verify,
                          .vocab_limit = mtp ? pol->default_mtp_vocab_limit : 0,

@@ -64,6 +64,7 @@ typedef struct {
   uint32_t expert_ids, expert_owner, expert_runs;
   int kv_mode;      // qd_kv_mode (0 BF16, 2 Q8, 3 K8V4 for head_dim=128 GQA)
   uint32_t capacity;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   qd_decoder_matrix embed, head; // the same matrix when tied
   uint32_t exl3_input, exl3_product; // FP32 scratch shared across all projections
   uint32_t norm;
@@ -107,6 +108,7 @@ uint32_t qd_decoder_cache_row(const qd_decoder_config *c);
 uint64_t qd_decoder_cache_bytes(const qd_decoder_config *c, uint32_t capacity);
 
 uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts);
+uint32_t qd_decoder_exl3_drafts_for(uint32_t start, uint32_t drafts, uint32_t gpu_cores);
 
 // Record rows starting at start. Rejected rows of a verify block need no
 // undo: the next step starts at an earlier position and overwrites them.

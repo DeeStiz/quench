@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
   mg15_config cfg;
   uint32_t capacity;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   mg15_matrix embed, head;
   uint32_t final_norm;
   uint32_t io_ids, logits, token, dummy;
@@ -96,6 +97,8 @@ uint32_t mg15_graph_kernels(const mg15_graph *g, const char **names);
 // Number of key partitions for GQA-grouped decode attention (rows < 16).
 uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,
                            uint32_t window);
+uint32_t mg15_decode_parts_for(uint32_t span, uint32_t rows, int is_sliding,
+                               uint32_t window, uint32_t gpu_cores);
 
 // Record a forward pass for `rows` tokens at positions [pos0, pos0 + rows).
 // When `want_logits` is nonzero, projects the last row through lm_head,

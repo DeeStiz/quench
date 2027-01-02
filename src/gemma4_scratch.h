@@ -21,11 +21,19 @@ enum {
   GEMMA4_MOE_SCRATCH = 13,         // buffers gemma4_moe_alloc creates (zero: none)
 };
 
+static inline uint32_t gemma4_row_global_parts(uint32_t gpu_cores) {
+  return qd_hardware_scale_parts_pow2(GEMMA4_PARTS, 32u, 512u, gpu_cores);
+}
+static inline uint32_t gemma4_row_local_parts(uint32_t gpu_cores) {
+  return qd_hardware_scale_parts_pow2(16u, 4u, 32u, gpu_cores);
+}
+
 // chunk: the most rows of a step (at most the capacity). copy_limit: the most
 // copied drafts a verify step checks, 0 without copying.
-static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
-                                        uint32_t capacity, uint32_t copy_limit,
-                                        size_t bytes[GEMMA4_SCRATCH]) {
+static inline void gemma4_scratch_sizes_for(const gemma4_config *c, uint32_t chunk,
+                                            uint32_t capacity, uint32_t copy_limit,
+                                            uint32_t gpu_cores,
+                                            size_t bytes[GEMMA4_SCRATCH]) {
   uint32_t H = c->hidden, FF = gemma4_max_ff(c), V = c->vocab, HEADS = c->heads;
   // The inputs of every layer for a row, unpacked in the gate buffer.
   uint32_t P = c->layers * c->layer_inputs;
@@ -45,9 +53,10 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
   // file whose widths those lack keeps the row kernels and the same buffers.
   uint32_t rows = gemma4_step_shapes(c) ? copy_limit + 1u : 0u;
   size_t partial =
-      capacity > 128 ? (size_t)GEMMA4_PARTS * HEADS * GEMMA4_GLOBAL_RECORD * 4u
-                     : 4u;
-  size_t step_parts = (size_t)gemma4_step_part_bytes(c, rows);
+      capacity > 128
+          ? (size_t)gemma4_row_global_parts(gpu_cores) * HEADS * GEMMA4_GLOBAL_RECORD * 4u
+          : 4u;
+  size_t step_parts = (size_t)gemma4_step_part_bytes_for(c, rows, gpu_cores);
   const size_t sizes[GEMMA4_SCRATCH] = {
       (size_t)m * 4u,          // ids
       (size_t)m * 4u,          // ends
@@ -80,17 +89,29 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
     bytes[i] = sizes[i];
 }
 
+static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
+                                        uint32_t capacity, uint32_t copy_limit,
+                                        size_t bytes[GEMMA4_SCRATCH]) {
+  gemma4_scratch_sizes_for(c, chunk, capacity, copy_limit, 0, bytes);
+}
+
 // The parts of attention where short prompt chunks check the drafts of a draft
 // model (a GGUF file, whose formats the decode steps lack). Each row then has as
 // many parts as it has alone, so that it computes the same bits.
+static inline size_t gemma4_row_part_bytes_for(const gemma4_config *c, uint32_t capacity,
+                                               uint32_t rows, uint32_t gpu_cores) {
+  uint32_t max_parts = gemma4_row_global_parts(gpu_cores);
+  uint32_t parts = (capacity + 63u) / 64u;
+  if (parts > max_parts)
+    parts = max_parts;
+  size_t each = (size_t)parts * c->heads * GEMMA4_GLOBAL_RECORD * 4u;
+  size_t step = (size_t)gemma4_step_part_bytes_for(c, rows, gpu_cores);
+  return rows * each > step ? rows * each : step;
+}
+
 static inline size_t gemma4_row_part_bytes(const gemma4_config *c, uint32_t capacity,
                                            uint32_t rows) {
-  uint32_t parts = (capacity + 63u) / 64u;
-  if (parts > GEMMA4_PARTS)
-    parts = GEMMA4_PARTS;
-  size_t each = (size_t)parts * c->heads * GEMMA4_GLOBAL_RECORD * 4u;
-  size_t step = (size_t)gemma4_step_part_bytes(c, rows);
-  return rows * each > step ? rows * each : step;
+  return gemma4_row_part_bytes_for(c, capacity, rows, 0);
 }
 
 // The MoE block's buffers. Steps of at most eight rows take only the first

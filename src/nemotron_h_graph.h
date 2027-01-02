@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
   nh_config c;
   uint32_t capacity; // positions the attention caches hold
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   int kv_cache_q4;   // NVFP4 KV rows
   int split;         // SSD-paged experts: split ops after routing/planning
   nh_q4 embed, head;

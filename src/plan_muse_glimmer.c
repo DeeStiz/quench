@@ -107,6 +107,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
   g->cfg = c;
   mg15_graph_formats(g);
   g->capacity = cap;
+  g->gpu_cores = o->gpu_cores;
   g->int8_prefill = o->int8_prefill;
   g->can_verify = o->dflash_dir || copies;
   g->dummy = g->io_ids = g->logits = g->token = QD_PLAN_HANDLE;

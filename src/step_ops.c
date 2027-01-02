@@ -3,6 +3,7 @@
 #include "checkpoint.h"
 #include "ggml_types.h"
 #include "gguf.h"
+#include "hardware.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -209,18 +210,26 @@ void qd_step_heads(qd_graph *g, const qd_step *s, uint32_t qp, uint32_t k, uint3
 
 // Runs the keys split into. More query heads make a key cost more registers
 // and time, and gain from more runs (docs/experiments.md, December 22, 2026).
-static uint32_t spans(uint32_t heads, uint32_t kv_heads) {
-  return heads / kv_heads > 4u ? 128u : 64u;
+// Always a power of two >= 8 so n / simds (simds 4 or 8) is exact.
+static uint32_t spans_for(uint32_t heads, uint32_t kv_heads, uint32_t gpu_cores) {
+  uint32_t base = heads / kv_heads > 4u ? 128u : 64u;
+  return qd_hardware_scale_parts_pow2(base, 8u, 256u, gpu_cores);
+}
+
+uint64_t qd_step_record_bytes_for(uint32_t rows, uint32_t heads, uint32_t kv_heads,
+                                  uint32_t gpu_cores) {
+  return (uint64_t)rows * heads * spans_for(heads, kv_heads, gpu_cores) * 258u * 4u;
 }
 
 uint64_t qd_step_record_bytes(uint32_t rows, uint32_t heads, uint32_t kv_heads) {
-  return (uint64_t)rows * heads * spans(heads, kv_heads) * 258u * 4u;
+  return qd_step_record_bytes_for(rows, heads, kv_heads, 0);
 }
 
-void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
-                       uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
-                       uint32_t heads, uint32_t kv_heads, float scale) {
-  uint32_t G = heads / kv_heads, n = spans(heads, kv_heads);
+void qd_step_attention_for(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache,
+                           uint32_t rec, uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows,
+                           uint32_t cap, uint32_t heads, uint32_t kv_heads, float scale,
+                           uint32_t gpu_cores) {
+  uint32_t G = heads / kv_heads, n = spans_for(heads, kv_heads, gpu_cores);
   uint32_t parts = (G == 12 || G == 16) ? 2u : 1u;
   // Eight pairs of queries and value accumulators need more registers per lane.
   uint32_t simds = (G == 8 || G == 16) ? 4u : 8u;
@@ -233,4 +242,11 @@ void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cac
   EMIT(g, kernel, B(q, k_cache, v_cache, rec), B(pos0, n, cap, heads, qd_f32_bits(scale)),
        kv_heads * parts, n / simds, rows, 32u * simds);
   EMIT(g, "q35_step_merge", B(rec, qp, out), B(n, heads), heads, rows, 1, 256);
+}
+
+void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
+                       uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
+                       uint32_t heads, uint32_t kv_heads, float scale) {
+  qd_step_attention_for(g, q, k_cache, v_cache, rec, qp, out, pos0, rows, cap, heads, kv_heads,
+                        scale, 0);
 }

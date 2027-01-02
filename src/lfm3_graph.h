@@ -39,6 +39,7 @@ typedef struct lfm3_graph lfm3_graph;
 struct lfm3_graph {
   lfm3_config c;
   uint32_t capacity;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   qd_matrix embed;
   uint32_t norm;
   lfm3_layer layer[LFM3_MAX_LAYERS];

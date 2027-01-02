@@ -1,5 +1,6 @@
 // Latent attention ops; see latent_attention.h.
 #include "latent_attention.h"
+#include "hardware.h"
 
 #define BIT(n) ((uint16_t)(1u << (n)))
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
@@ -49,9 +50,10 @@ static uint32_t take(qd_scratch_pool *pool, uint64_t bytes, int *failed, char *e
 
 // Threadgroups that split one row's keys, a power of two: every other count
 // would need saved graphs of its own.
-static uint32_t split_keys(uint32_t keys) {
+static uint32_t split_keys(uint32_t keys, uint32_t gpu_cores) {
+  uint32_t cap = qd_hardware_scale_parts_pow2(64u, 8u, 128u, gpu_cores);
   uint32_t n = 1;
-  while (n < 64u && keys > n * 128u)
+  while (n < cap && keys > n * 128u)
     n *= 2u;
   return n;
 }
@@ -62,7 +64,7 @@ int qd_latent_take_step(qd_latent_work *w, const qd_latent_shape *a, qd_scratch_
   uint32_t L = qd_latent_dim(a), P = qd_latent_plain(a), V = qd_latent_value(a);
   uint32_t Q = P + QD_LATENT_ROTARY, R = L + QD_LATENT_ROTARY;
   uint64_t m = rows, heads = m * a->heads;
-  *w = (qd_latent_work){.parts = split_keys(keys)};
+  *w = (qd_latent_work){.parts = split_keys(keys, a->gpu_cores)};
   w->low = TAKE(m * a->q_rank * 2u);
   w->scaled = TAKE(m * a->q_rank * 2u);
   w->squares = TAKE(m * (a->q_rank / QD_STEP_SPAN) * 4u);

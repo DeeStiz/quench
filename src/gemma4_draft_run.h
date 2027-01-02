@@ -40,5 +40,9 @@ uint32_t gemma4_drafter_steps(gemma4_drafter *d, uint32_t room);
 int gemma4_drafter_propose(gemma4_drafter *d, const gemma4_draft_runner *run, uint32_t tap,
                            uint32_t row, uint32_t pos, uint32_t id, uint32_t steps, uint32_t *out);
 void gemma4_drafter_observe(gemma4_drafter *d, uint32_t checked, uint32_t accepted);
+void gemma4_drafter_set_gpu_cores(gemma4_drafter *d, uint32_t gpu_cores);
+void gemma4_drafter_set_costs(gemma4_drafter *d, gemma4_draft_costs costs);
+int gemma4_drafter_time(gemma4_drafter *d, const gemma4_draft_runner *run, uint32_t tap,
+                        uint32_t row, uint32_t pos, uint32_t id, uint32_t steps);
 
 #endif

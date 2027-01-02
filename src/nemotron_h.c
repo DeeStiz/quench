@@ -11,6 +11,7 @@
 #include "nemotron_h.h"
 #include "verify_width.h"
 #include "nemotron_h_graph.h"
+#include "hardware.h"
 #include "nemotron_h_park.h"
 
 #include "adapter.h"
@@ -1127,7 +1128,10 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   // decodes plainly.
   e->copier.gram = options->kv_cache_q4 ? 0 : options->copy_gram;
   e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
+  qd_hardware hw = {0};
+  (void)qd_hardware_probe(&hw);
   e->g.capacity = e->options.capacity;
+  e->g.gpu_cores = hw.gpu_cores;
   e->g.kv_cache_q4 = e->options.kv_cache_q4;
   e->g.scratch.create = stage_scratch_buffer;
   e->g.scratch.lowest_handle = 1;

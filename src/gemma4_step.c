@@ -119,30 +119,41 @@ void gemma4_step_heads(qd_graph *g, uint32_t q, uint32_t k, uint32_t v, uint32_t
        heads + 2u * kv_heads, rows, 1, D / 2u);
 }
 
-void gemma4_step_attention(qd_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
-                           uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
-                           int full, uint32_t window, uint32_t pos, uint32_t slots,
-                           uint32_t rows) {
+void gemma4_step_attention_for(qd_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
+                               uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
+                               int full, uint32_t window, uint32_t pos, uint32_t slots,
+                               uint32_t rows, uint32_t gpu_cores) {
   // src/gemma4.c gives a block's rows fewer runs than a single row, and short
   // contexts another kernel. Here both are fixed, which makes the rows equal.
   uint32_t width = heads / kv_heads * 32u;
   if (full) {
+    uint32_t n = gemma4_step_global_parts(gpu_cores);
     EMIT(g, "gemma_global_gqa_parts", B(query, k_cache, v_cache, parts),
-         B(pos, GEMMA4_STEP_GLOBAL_PARTS, heads, kv_heads), kv_heads, GEMMA4_STEP_GLOBAL_PARTS,
-         rows, width);
-    EMIT(g, "gemma_global_merge", B(parts, out), B(GEMMA4_STEP_GLOBAL_PARTS, heads), heads, rows, 1,
-         256);
+         B(pos, n, heads, kv_heads), kv_heads, n, rows, width);
+    EMIT(g, "gemma_global_merge", B(parts, out), B(n, heads), heads, rows, 1, 256);
   } else {
-    EMIT(g, window == 512u ? "gemma_local_gqa_parts_w512" : "gemma_local_gqa_parts", B(query, k_cache, v_cache, parts),
-         B(pos, GEMMA4_STEP_LOCAL_PARTS, slots, heads, kv_heads), kv_heads, GEMMA4_STEP_LOCAL_PARTS,
-         rows, width);
-    EMIT(g, "gemma_local_merge", B(parts, out), B(GEMMA4_STEP_LOCAL_PARTS, heads), heads, rows, 1,
-         128);
+    uint32_t n = gemma4_step_local_parts(gpu_cores);
+    EMIT(g, window == 512u ? "gemma_local_gqa_parts_w512" : "gemma_local_gqa_parts",
+         B(query, k_cache, v_cache, parts), B(pos, n, slots, heads, kv_heads), kv_heads, n, rows,
+         width);
+    EMIT(g, "gemma_local_merge", B(parts, out), B(n, heads), heads, rows, 1, 128);
   }
 }
 
+void gemma4_step_attention(qd_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
+                           uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
+                           int full, uint32_t window, uint32_t pos, uint32_t slots,
+                           uint32_t rows) {
+  gemma4_step_attention_for(g, query, k_cache, v_cache, parts, out, heads, kv_heads, full, window,
+                            pos, slots, rows, 0);
+}
+
+uint64_t gemma4_step_part_bytes_for(const gemma4_config *c, uint32_t rows, uint32_t gpu_cores) {
+  return (uint64_t)rows * c->heads * gemma4_step_global_parts(gpu_cores) * GEMMA4_STEP_RECORD * 4u;
+}
+
 uint64_t gemma4_step_part_bytes(const gemma4_config *c, uint32_t rows) {
-  return (uint64_t)rows * c->heads * GEMMA4_STEP_GLOBAL_PARTS * GEMMA4_STEP_RECORD * 4u;
+  return gemma4_step_part_bytes_for(c, rows, 0);
 }
 
 int gemma4_step_shapes(const gemma4_config *c) {
@@ -209,8 +220,8 @@ void gemma4_step_build(qd_graph *g, const gemma4_config *c, const gemma4_roles *
       qd_step_project(g, &s, l->v, b->v, kv * D);
     gemma4_step_heads(g, b->q, owner ? b->k : 0, values ? b->v : b->k, l->qn, l->kn, b->query, l->kc, l->vc,
                       heads, kv, full, pos, l->slots, rows, c->rms_eps);
-    gemma4_step_attention(g, b->query, l->kc, l->vc, b->parts, b->context, heads, kv, full,
-                          c->window, pos, l->slots, rows);
+    gemma4_step_attention_for(g, b->query, l->kc, l->vc, b->parts, b->context, heads, kv, full,
+                              c->window, pos, l->slots, rows, b->gpu_cores);
     gemma4_step_out(g, b->context, l->o, b->update, b->update_squares, heads * D, H, rows, verify);
     gemma4_step_join(g, &s, b->update, b->update_squares, l->post, 0, l->pre_ff);
     gemma4_step_geglu(g, &s, l->gate, l->up, b->act, FF);

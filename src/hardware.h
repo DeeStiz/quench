@@ -30,6 +30,7 @@ typedef struct {
   uint16_t os_major, os_minor; // macOS version; 0.0 when unknown
   uint32_t max_threads;        // maxThreadsPerThreadgroup.width; 0 unknown
   uint32_t threadgroup_memory; // maxThreadgroupMemoryLength; 0 unknown
+  uint32_t gpu_cores;          // GPU core count (IOKit AGXAccelerator); 0 unknown
 } qd_hardware;
 
 // What the engine needs from a GPU. The sources are in docs/hardware.md.
@@ -40,6 +41,9 @@ typedef struct {
 // defaults (the 131,072-position Qwen4 default, Qwen3.5's matrix-unit prompt
 // kernels) apply from this family up.
 #define QD_VERIFIED_APPLE_FAMILY 10
+// GPU core count of the verified 48 GiB M5 Max. Split-K partition budgets and
+// reference draft-cost curves were measured at this width.
+#define QD_REF_GPU_CORES 40u
 // The oldest macOS the 8-bit prompt kernels (src/int8_prefill.h) have been run
 // on. They compile for QD_MIN_MACOS_MAJOR too, so --prefill int8 takes them
 // there, but no Mac chooses them by itself until they have been tested on it.
@@ -134,5 +138,58 @@ int qd_memory_elsewhere_checked(uint64_t *bytes);
 // Lowers h's working set to what is left beside `elsewhere` bytes, less an
 // eighth of memory for the system and its file cache. 0 changes nothing.
 void qd_hardware_beside(qd_hardware *h, uint64_t elsewhere);
+
+// Scale a split-K partition budget calibrated at QD_REF_GPU_CORES (40 cores)
+// to another Mac's GPU core count. Unknown (0) or 40 cores returns base_parts
+// verbatim so the reference M5 Max and assumed hardware keep identical plans.
+static inline uint32_t qd_hardware_scale_parts(uint32_t base_parts, uint32_t min_parts,
+                                               uint32_t max_parts, uint32_t gpu_cores) {
+  if (!gpu_cores || gpu_cores == QD_REF_GPU_CORES)
+    return base_parts;
+  uint64_t scaled =
+      ((uint64_t)base_parts * (uint64_t)gpu_cores + QD_REF_GPU_CORES / 2u) / QD_REF_GPU_CORES;
+  if (min_parts < 1u)
+    min_parts = 1u;
+  if (scaled < min_parts)
+    return min_parts;
+  if (max_parts && scaled > max_parts)
+    return max_parts;
+  return (uint32_t)scaled;
+}
+
+// Nearest power-of-two partition count scaled from QD_REF_GPU_CORES. Keeps
+// saved graph counts small and respects SIMD-group alignment (e.g. 8).
+static inline uint32_t qd_hardware_scale_parts_pow2(uint32_t base_parts, uint32_t min_parts,
+                                                    uint32_t max_parts, uint32_t gpu_cores) {
+  if (!gpu_cores || gpu_cores == QD_REF_GPU_CORES)
+    return base_parts;
+  uint32_t scaled = qd_hardware_scale_parts(base_parts, min_parts, max_parts, gpu_cores);
+  uint32_t lo = 1u;
+  while (lo <= scaled / 2u)
+    lo *= 2u;
+  if (lo < min_parts)
+    lo = min_parts;
+  uint32_t hi = lo <= UINT32_MAX / 2u ? lo * 2u : lo;
+  if ((!max_parts || hi <= max_parts) && scaled > lo && (scaled - lo) >= (hi - scaled))
+    return hi;
+  return lo;
+}
+
+// Cap the default prompt chunk to 512 on low-core pre-M5 GPUs (<= 12 cores,
+// family < 10) to avoid multi-second Metal command buffers and watchdog resets
+// on M1-M4 base chips. Explicit --chunk overrides bypass this helper.
+static inline uint32_t qd_hardware_default_chunk(uint32_t base_chunk, const qd_hardware *h) {
+  if (h && h->apple_family && h->apple_family < QD_VERIFIED_APPLE_FAMILY &&
+      h->gpu_cores && h->gpu_cores <= 12u && base_chunk > 512u)
+    return 512u;
+  return base_chunk;
+}
+
+// 1 when h matches the reference 40-core M5 Max that static draft-cost tables
+// were timed on. Other chips or core counts calibrate and cache their own.
+static inline int qd_hardware_is_reference_m5_max(const qd_hardware *h) {
+  return h && h->measured && !h->simulated && h->apple_family == QD_VERIFIED_APPLE_FAMILY &&
+         (!h->gpu_cores || h->gpu_cores == QD_REF_GPU_CORES);
+}
 
 #endif

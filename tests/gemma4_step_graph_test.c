@@ -22,7 +22,7 @@ static const qd_signature adapter[] = {
 static gemma4_config config;
 static gemma4_roles roles;
 static const gemma4_step_buffers buffers = {
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, {17, {18, 19, 20, 4, 64}, 21}, NULL};
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, {17, {18, 19, 20, 4, 64}, 21}, NULL, 0};
 static qd_op one[MAX_OPS], block[MAX_OPS];
 
 static uint32_t handle = 100;

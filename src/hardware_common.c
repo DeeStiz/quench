@@ -63,11 +63,23 @@ static int lower_macos(qd_hardware *h) {
   return 1;
 }
 
+static int lower_cores(qd_hardware *h) {
+  const char *value = getenv("QUENCH_GPU_CORES");
+  unsigned long cores;
+  if (!value || !h->gpu_cores || digits(&value, &cores) || *value || !cores ||
+      cores >= h->gpu_cores)
+    return 0;
+  h->gpu_cores = (uint32_t)cores;
+  return 1;
+}
+
 int qd_hardware_apply_override(qd_hardware *h) {
   if (!h->measured || !h->apple_family)
     return 0;
   int family = lower_family(h);
-  return lower_macos(h) || family;
+  int macos = lower_macos(h);
+  int cores = lower_cores(h);
+  return family || macos || cores;
 }
 
 // The M-series generation of an Apple GPU family (Apple's Metal feature set

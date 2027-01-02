@@ -8,6 +8,7 @@
 #include "stage_device.h"
 #include "verify_width.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
 #include <stdio.h>
@@ -77,6 +78,90 @@ static inline int qd_load_draft_costs(qd_cost_model model, qd_draft_costs *out) 
   return ok ? qd_cost_parse(data, (size_t)st.st_size, key, model.cap, out) : -1;
 }
 
+static inline int qd_tuning_cache_dir(char *dir, size_t size, int create) {
+  const char *home = getenv("HOME");
+  const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
+  if (!home || home[0] != '/' || (disabled && *disabled && strcmp(disabled, "0")))
+    return -1;
+  char base[1024];
+  int n = snprintf(base, sizeof base, "%s/.quench", home);
+  if (n <= 0 || (size_t)n >= sizeof base)
+    return -1;
+  n = snprintf(dir, size, "%s/tuning", base);
+  if (n <= 0 || (size_t)n >= size)
+    return -1;
+  if (create) {
+    if (mkdir(base, 0700) && errno != EEXIST)
+      return -1;
+    if (mkdir(dir, 0700) && errno != EEXIST)
+      return -1;
+  }
+  return 0;
+}
+
+static inline int qd_draft_costs_cache_path(qd_cost_model model, uint32_t gpu_cores, int create,
+                                            char *path, size_t size, char key[QD_COST_KEY]) {
+  char dir[1024];
+  if (qd_tuning_cache_dir(dir, sizeof dir, create) || qd_cost_key(model, key))
+    return -1;
+  int n = snprintf(path, size, "%s/draft-costs-v1-%s-%s-c%u.json", dir, model.family, key,
+                   gpu_cores);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+// Returns 1 on valid cache hit, 0 on cache miss or invalid cache.
+static inline int qd_read_cached_draft_costs(qd_cost_model model, uint32_t gpu_cores,
+                                             qd_draft_costs *out) {
+  char path[1536], data[4096], key[QD_COST_KEY];
+  if (qd_draft_costs_cache_path(model, gpu_cores, 0, path, sizeof path, key))
+    return 0;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0)
+    return 0;
+  struct stat st;
+  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+           st.st_size < (off_t)sizeof data && read(fd, data, sizeof data) == st.st_size;
+  close(fd);
+  return ok && !qd_cost_parse(data, (size_t)st.st_size, key, model.cap, out);
+}
+
+static inline int qd_write_draft_costs_file(const char *path, const char *key, qd_cost_model model,
+                                            uint32_t position, const qd_draft_costs *costs,
+                                            int replace) {
+  char tmp[2048];
+  int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+  if (n <= 0 || (size_t)n >= sizeof tmp || model.cap != costs->cap || !qd_cost_valid(costs))
+    return -1;
+  json_t *ms = json_array();
+  for (uint32_t i = 0; i <= costs->cap; ++i)
+    if (json_array_append_new(ms, json_real(costs->ms[i]))) {
+      json_decref(ms);
+      return -1;
+    }
+  json_t *record = json_pack("{s:i,s:s,s:i,s:i,s:o}", "version", 1, "key", key, "cap",
+                             (int)model.cap, "position", (int)position, "ms", ms);
+  if (!record)
+    return -1;
+  int fd = mkstemp(tmp);
+  int ok = fd >= 0 && !json_dumpfd(record, fd, JSON_COMPACT) && !fsync(fd);
+  json_decref(record);
+  if (fd < 0)
+    return -1;
+  if (close(fd) || !ok || (replace ? rename(tmp, path) : link(tmp, path)))
+    ok = 0;
+  if (!replace || !ok)
+    unlink(tmp);
+  return ok ? 0 : -1;
+}
+
+static inline int qd_write_cached_draft_costs(qd_cost_model model, uint32_t gpu_cores,
+                                              uint32_t position, const qd_draft_costs *costs) {
+  char path[1536], key[QD_COST_KEY];
+  if (qd_draft_costs_cache_path(model, gpu_cores, 1, path, sizeof path, key))
+    return -1;
+  return qd_write_draft_costs_file(path, key, model, position, costs, 1);
+}
+
 #if defined(Q35_DRAFT_BENCH) || defined(LFM3_CALIBRATE)
 // Both benchmarks accept POSITION --save-costs FILE [CAP]. Record only on
 // fresh timings. Never remeasure or overwrite a file selected for inference.
@@ -100,30 +185,10 @@ static inline int qd_cost_args(int argc, char **argv, uint32_t *position, uint32
 
 static inline int qd_save_draft_costs(const char *path, qd_cost_model model, uint32_t position,
                                      const qd_draft_costs *costs) {
-  char key[QD_COST_KEY], tmp[4096];
-  int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
-  if (n <= 0 || (size_t)n >= sizeof tmp || model.cap != costs->cap || !qd_cost_valid(costs) ||
-      qd_cost_key(model, key))
+  char key[QD_COST_KEY];
+  if (qd_cost_key(model, key))
     return -1;
-  json_t *ms = json_array();
-  for (uint32_t i = 0; i <= costs->cap; ++i)
-    if (json_array_append_new(ms, json_real(costs->ms[i]))) {
-      json_decref(ms);
-      return -1;
-    }
-  json_t *record = json_pack("{s:i,s:s,s:i,s:i,s:o}", "version", 1, "key", key, "cap",
-                             (int)model.cap, "position", (int)position, "ms", ms);
-  if (!record)
-    return -1;
-  int fd = mkstemp(tmp);
-  int ok = fd >= 0 && !json_dumpfd(record, fd, JSON_COMPACT) && !fsync(fd);
-  json_decref(record);
-  if (fd < 0)
-    return -1;
-  if (close(fd) || !ok || link(tmp, path))
-    ok = 0;
-  unlink(tmp);
-  return ok ? 0 : -1;
+  return qd_write_draft_costs_file(path, key, model, position, costs, 0);
 }
 #endif
 #endif

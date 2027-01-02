@@ -115,6 +115,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              qd_pg(64) + (1u << 20);
 
   g->capacity = (uint32_t)cap;
+  g->gpu_cores = o->gpu_cores;
   g->kv_cache_q4 = o->nvfp4;
   g->norm_offset = 1;
   g->split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && c->experts != 0;

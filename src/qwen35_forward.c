@@ -150,13 +150,13 @@ static uint32_t attend(q35_forward *f, qd_graph *g, const q35_layer *L,
     qd_step s = {.H = c->hidden, .rows = rows, .offset = f->norm_flags & QD_NORM_OFFSET,
                  .eps = c->eps, .verify = 1};
     uint32_t q = scratch_alloc(f, (uint64_t)rows * Q * 2);
-    uint32_t rec = scratch_alloc(f, qd_step_record_bytes(rows, nh, nkv));
+    uint32_t rec = scratch_alloc(f, qd_step_record_bytes_for(rows, nh, nkv, f->gpu_cores));
     uint32_t out = scratch_alloc(f, (uint64_t)rows * Q * 2);
     qd_step_heads(g, &s, qp, k, v, L->q_norm, L->k_norm,
                   f->vision ? f->image_positions : 0, q, S->k_cache, S->v_cache,
                   nh, nkv, start, cap, c->rope_theta);
-    qd_step_attention(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
-                      cap, nh, nkv, (float)pow((double)D, -0.5));
+    qd_step_attention_for(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
+                          cap, nh, nkv, (float)pow((double)D, -0.5), f->gpu_cores);
     return out;
   }
   uint32_t qn = scratch_alloc(f, (uint64_t)rows * Q * 2);
@@ -312,13 +312,13 @@ static void step_attention(q35_forward *f, qd_graph *g, qd_step *s,
     out = attend(f, g, L, S, qp, k, v, start, rows, 0);
   } else {
     uint32_t q = scratch_alloc(f, (uint64_t)rows * Q * 2);
-    uint32_t rec = scratch_alloc(f, qd_step_record_bytes(rows, nh, nkv));
+    uint32_t rec = scratch_alloc(f, qd_step_record_bytes_for(rows, nh, nkv, f->gpu_cores));
     out = scratch_alloc(f, (uint64_t)rows * Q * 2);
     qd_step_heads(g, s, qp, k, v, L->q_norm, L->k_norm,
                   f->vision ? f->image_positions : 0, q, S->k_cache, S->v_cache,
                   nh, nkv, start, cap, c->rope_theta);
-    qd_step_attention(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
-                      cap, nh, nkv, (float)pow((double)D, -0.5));
+    qd_step_attention_for(g, q, S->k_cache, S->v_cache, rec, qp, out, start, rows,
+                          cap, nh, nkv, (float)pow((double)D, -0.5), f->gpu_cores);
   }
   qd_step_residual(g, s, out, L->o, Q, 1, L->post_norm);
 }

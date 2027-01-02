@@ -306,6 +306,7 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, const blo
     }
     f->split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && f->c.experts && !f->c.exl3;
     f->capacity = o->capacity;
+    f->gpu_cores = o->gpu_cores;
     f->kv_q4 = o->nvfp4;
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
     f->scratch = qd_plan_pool(&w->counter, 0);

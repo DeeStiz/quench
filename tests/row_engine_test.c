@@ -84,7 +84,8 @@ static int propose(void *ctx, uint32_t id, uint32_t most, uint32_t *out, int sam
   return (int)most;
 }
 
-static uint32_t shorten(uint32_t start, uint32_t drafts) {
+static uint32_t shorten(void *ctx, uint32_t start, uint32_t drafts) {
+  (void)ctx;
   assert(start == 6 && drafts == 3);
   return 1;
 }

@@ -1189,6 +1189,15 @@ int main(void) {
   assert(mg15_decode_parts(100, 1, 1, 2048) == 1);
   assert(mg15_decode_parts(3000, 1, 1, 2048) == 16);
   assert(mg15_decode_parts(4096, 1, 0, 2048) == 64);
+  // GPU core scaling: 0 and 40 match M5 Max; 10-core scales down; 80-core scales up.
+  assert(mg15_decode_parts_for(3000, 1, 1, 2048, 40) == 16);
+  assert(mg15_decode_parts_for(4096, 1, 0, 2048, 40) == 64);
+  assert(mg15_decode_parts_for(3000, 1, 1, 2048, 10) == 4);
+  assert(mg15_decode_parts_for(4096, 1, 0, 2048, 10) == 16);
+  assert(mg15_decode_parts_for(3000, 1, 1, 2048, 20) == 8);
+  assert(mg15_decode_parts_for(4096, 1, 0, 2048, 20) == 32);
+  assert(mg15_decode_parts_for(3000, 1, 1, 2048, 80) == 32);
+  assert(mg15_decode_parts_for(8192, 1, 0, 2048, 80) == 128);
 
   qd_scratch_free(&g.scratch);
   g.scratch = (qd_scratch_pool){.create = count_alloc, .context = &next, .lowest_handle = 1};

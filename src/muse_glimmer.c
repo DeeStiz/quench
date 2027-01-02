@@ -24,11 +24,13 @@
 #include "turn_state.h"
 #include "weights_bind.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -408,8 +410,8 @@ static uint32_t verify_span(const mg15_engine *e, uint32_t pos, uint32_t max) {
   uint32_t window = e->g.cfg.sliding_window;
   for (uint32_t i = 1; i < max; ++i)
     for (int local = 0; local <= 1; ++local)
-      if (mg15_decode_parts(pos + 1, 1u, local, window) !=
-          mg15_decode_parts(pos + 1 + i, 1u, local, window))
+      if (mg15_decode_parts_for(pos + 1, 1u, local, window, e->g.gpu_cores) !=
+          mg15_decode_parts_for(pos + 1 + i, 1u, local, window, e->g.gpu_cores))
         return i;
   return max;
 }
@@ -594,16 +596,30 @@ static int time_blocks(mg15_engine *e) {
 
 // Where the times of this Mac, build, model, assistant and row limit are kept.
 static int costs_path(const mg15_engine *e, const char *directory, const char *metallib,
-                      char *path, size_t size) {
+                      int create, char *path, size_t size) {
   const char *home = getenv("HOME");
-  char kernels[96], model[65];
+  const char *disabled = getenv("QUENCH_NO_PIPELINE_CACHE");
+  char kernels[96], model[65], base[512], dir[640];
   uint8_t key[32];
-  if (!home || home[0] != '/' || stage_tile_identity(metallib, kernels, sizeof kernels) < 0 ||
+  if (!home || home[0] != '/' || (disabled && *disabled && strcmp(disabled, "0")) ||
+      stage_tile_identity(metallib, kernels, sizeof kernels) < 0 ||
       mg15_prefix_key(directory, e->options.dflash_dir, metallib, 0, 0, e->draft.verify_rows, key))
     return -1;
+  int bn = snprintf(base, sizeof base, "%s/.quench", home);
+  int dn = snprintf(dir, sizeof dir, "%s/tuning", base);
+  if (bn <= 0 || (size_t)bn >= sizeof base || dn <= 0 || (size_t)dn >= sizeof dir)
+    return -1;
+  if (create) {
+    if (mkdir(base, 0700) && errno != EEXIST)
+      return -1;
+    if (mkdir(dir, 0700) && errno != EEXIST)
+      return -1;
+  }
   for (int i = 0; i < 32; ++i)
     snprintf(model + 2 * i, 3, "%02x", key[i]);
-  int n = snprintf(path, size, "%s/.quench/tuning/glimmer-v1-%s-%s", home, model, kernels);
+  int n = e->g.gpu_cores
+              ? snprintf(path, size, "%s/glimmer-v1-%s-%s-c%u", dir, model, kernels, e->g.gpu_cores)
+              : snprintf(path, size, "%s/glimmer-v1-%s-%s", dir, model, kernels);
   return n > 0 && (size_t)n < size ? 0 : -1;
 }
 
@@ -614,12 +630,13 @@ static int find_costs(mg15_engine *e, const char *directory, const char *metalli
   // Too small to time a full block. Save nothing: larger contexts share the file.
   if (e->work_rows < MGDF_MAX_VERIFY || e->g.capacity <= MGDF_BLOCK)
     return 0;
-  int keep = !costs_path(e, directory, metallib, path, sizeof path);
+  int keep = !costs_path(e, directory, metallib, 0, path, sizeof path);
   if (keep && !mgdf_read_costs(path, &e->costs))
     return 0;
   if (time_blocks(e))
     return -1;
-  if (keep && stage_thermal() < 2 && mgdf_save_costs(path, &e->costs))
+  if (stage_thermal() < 2 && !costs_path(e, directory, metallib, 1, path, sizeof path) &&
+      mgdf_save_costs(path, &e->costs))
     fprintf(stderr, "quench: cannot save Glimmer's draft times in ~/.quench/tuning, so every "
                     "start measures them again\n");
   return 0;
@@ -1312,9 +1329,12 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   if (draft && !options->copy_limit && e->copier.gram && e->copier.gram < 16u &&
       (!options->dflash_max_rows || options->dflash_max_rows >= MGDF_TILE))
     e->copier.gram = 16u;
+  qd_hardware hw = {0};
+  int probed = !qd_hardware_probe(&hw);
+  e->g.gpu_cores = hw.gpu_cores;
   e->chunk = options->chunk && options->chunk <= QD_MAX_CHUNK
                  ? options->chunk
-                 : MG15_DEFAULT_CHUNK;
+                 : qd_hardware_default_chunk(MG15_DEFAULT_CHUNK, probed ? &hw : NULL);
   uint32_t verify = e->g.can_verify ? MGDF_MAX_VERIFY : 1u;
   if (e->copier.gram && e->copier.limit >= MG15_BULK_MIN - 1u)
     verify = MG15_BULK_MAX;
@@ -1333,9 +1353,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     mg15_close((qd_adapter *)e);
     return NULL;
   }
-  qd_hardware hw;
-  e->g.int8_prefill = !qd_hardware_probe(&hw) &&
-                      qd_int8_prefill((qd_prefill)options->prefill, &hw, NULL, 0);
+  e->g.int8_prefill = probed && qd_int8_prefill((qd_prefill)options->prefill, &hw, NULL, 0);
   if (disk && mg15_prefix_key(directory, options->dflash_dir, metallib, e->g.int8_prefill,
                               options->capacity, key_rows, e->disk.key)) {
     fail_msg(error, error_size, "cannot identify files for Glimmer disk prefix reuse");
@@ -1438,7 +1456,8 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     }
     e->prewarm_s = now() - tp;
   }
-  if (draft && stage_routes() && find_costs(e, directory, metallib)) {
+  if (draft && (stage_routes() || !qd_hardware_is_reference_m5_max(&hw)) &&
+      find_costs(e, directory, metallib)) {
     fail_msg(error, error_size, "%s", e->g.error);
     mg15_close((qd_adapter *)e);
     return NULL;

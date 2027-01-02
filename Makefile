@@ -85,11 +85,11 @@ PLAN_SOURCES := src/park_store.c src/check.c src/model_plan.c src/plan_qwen4.c s
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
-build/quench: LDFLAGS += -framework Foundation -framework Metal
+build/quench: LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 else
 PLAN += $(OBJ)/src/hardware_portable.o
 endif
-APPLE_LIBS := -framework Foundation -framework Metal
+APPLE_LIBS := -framework Foundation -framework Metal -framework IOKit
 STRICT = $(filter-out -Wconversion,$(CFLAGS)) -Werror
 
 build $(OBJ)/src $(OBJ)/tests:
@@ -193,7 +193,7 @@ build/hardware_test: $(OBJ)/tests/hardware_test.o $(OBJ)/src/hardware_common.o
 # tests/server_plan_test.py). mk/server_plan.mk links it into the server.
 SERVER_PLAN := $(OBJ)/src/server_plan.o $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT)
 ifeq ($(shell uname -s),Darwin)
-build/server_plan_test build/server_plan_cli: LDFLAGS += -framework Foundation -framework Metal
+build/server_plan_test build/server_plan_cli: LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 else
 build/server_plan_cli: LDFLAGS += -pthread
 endif

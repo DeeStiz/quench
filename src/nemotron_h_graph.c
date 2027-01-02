@@ -5,6 +5,7 @@
 
 #include "checkpoint.h"
 #include "ggml_types.h"
+#include "hardware.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -109,7 +110,8 @@ uint32_t nh_graph_parts(const nh_graph *g, uint32_t start, uint32_t rows) {
   if (rows > 8 || g->kv_cache_q4 == QD_KV_NVFP4 || c->n_heads / c->n_kv > 16)
     return 0;
   uint32_t span = start + rows;
-  return span < 1024u ? 4u : span < 4096u ? 8u : span < 16384u ? 32u : 64u;
+  uint32_t base = span < 1024u ? 4u : span < 4096u ? 8u : span < 16384u ? 32u : 64u;
+  return qd_hardware_scale_parts_pow2(base, 2u, 128u, g->gpu_cores);
 }
 
 static uint32_t scratch_alloc(nh_graph *g, uint64_t bytes) {

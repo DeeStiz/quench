@@ -58,6 +58,7 @@ typedef struct {
   uint32_t hidden, ff, heads, target, vocab; // target: the width of the model it drafts for
   int packed; // the checkpoint index already has the matrices as MLX affine (GGUF)
   float eps;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   qd_matrix table, pre, post;
   uint32_t norm;
   gemma4_draft_layer layer[GEMMA4_DRAFT_LAYERS];
