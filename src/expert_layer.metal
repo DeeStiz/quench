@@ -222,8 +222,12 @@ kernel void expert_plan(device const uint *ids, device uint *pos,
   u0 += offsets[sg].y;
   for (uint j = 0; j < t0; ++j)
     owner[f0 + j] = tid;
-  for (uint j = 0; j < t0; j += 4u)
-    runs[++u0] = (f0 + j) | min(4u, t0 - j) << 24;
+  for (uint j = 0; j < t0; j += 4u) {
+    uint nt = min(4u, t0 - j);
+    uint rr = min(nt * 16u, c0 - j * 16u);
+    uint trim8 = (nt * 16u - rr) >> 3;
+    runs[++u0] = (f0 + j) | (nt << 24) | (trim8 << 28);
+  }
   uint b0 = f0 * 16u;
   base[tid] = b0;
   for (uint j = c0; j < ((c0 + 15u) & ~15u); ++j)
@@ -233,8 +237,12 @@ kernel void expert_plan(device const uint *ids, device uint *pos,
   u1 += offsets[8u + sg].y;
   for (uint j = 0; j < t1; ++j)
     owner[f1 + j] = tid + 256u;
-  for (uint j = 0; j < t1; j += 4u)
-    runs[++u1] = (f1 + j) | min(4u, t1 - j) << 24;
+  for (uint j = 0; j < t1; j += 4u) {
+    uint nt = min(4u, t1 - j);
+    uint rr = min(nt * 16u, c1 - j * 16u);
+    uint trim8 = (nt * 16u - rr) >> 3;
+    runs[++u1] = (f1 + j) | (nt << 24) | (trim8 << 28);
+  }
   uint b1 = f1 * 16u;
   base[tid + 256u] = b1;
   for (uint j = c1; j < ((c1 + 15u) & ~15u); ++j)

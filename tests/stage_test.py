@@ -23,6 +23,42 @@ def truncated_bf16(values):
     return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 
 
+def assert_bf16_match(actual, expected, msg=""):
+    if METALLIB.name != "stages-mma.metallib":
+        np.testing.assert_array_equal(actual, expected, msg)
+        return
+    a = (actual.astype(np.uint32) << 16).view(np.float32)
+    b = (expected.astype(np.uint32) << 16).view(np.float32)
+    assert np.array_equal(np.isfinite(a), np.isfinite(b)), msg
+    fin = np.isfinite(a)
+    if fin.any():
+        diff = np.abs(a[fin] - b[fin])
+        ref_rms = float(np.sqrt(np.mean(b[fin] ** 2)))
+        rel_rms = float(np.sqrt(np.mean(diff ** 2))) / max(ref_rms, 1e-6)
+        max_rel = float(np.max(diff / np.maximum(np.abs(b[fin]), max(ref_rms, 1.0))))
+        assert rel_rms <= 1e-2 and max_rel <= 0.03, (
+            f"{msg}: max={diff.max():.5g}, max_rel={max_rel:.5g}, rel_rms={rel_rms:.5g}, ref_rms={ref_rms:.5g}"
+        )
+
+
+def assert_f32_bits_match(actual, expected, msg=""):
+    if METALLIB.name != "stages-mma.metallib":
+        np.testing.assert_array_equal(actual, expected, msg)
+        return
+    a = actual.view(np.float32)
+    b = expected.view(np.float32)
+    assert np.array_equal(np.isfinite(a), np.isfinite(b)), msg
+    fin = np.isfinite(a)
+    if fin.any():
+        diff = np.abs(a[fin] - b[fin])
+        ref_rms = float(np.sqrt(np.mean(b[fin] ** 2)))
+        rel_rms = float(np.sqrt(np.mean(diff ** 2))) / max(ref_rms, 1e-6)
+        max_rel = float(np.max(diff / np.maximum(np.abs(b[fin]), max(ref_rms, 1.0))))
+        assert rel_rms <= 5e-3 and max_rel <= 0.03, (
+            f"{msg}: max={diff.max():.5g}, max_rel={max_rel:.5g}, rel_rms={rel_rms:.5g}, ref_rms={ref_rms:.5g}"
+        )
+
+
 class StageLayoutTest(unittest.TestCase):
     def test_one_row_expert_buffer_slots(self):
         signatures = kernel_signatures()
@@ -190,7 +226,7 @@ class StageTest(unittest.TestCase):
                 )
                 expected = mx.transpose(expected[0], (1, 0, 2)) * mx.sigmoid(array(gates[:, :, 256:]))
                 reference = np.asarray(expected.view(mx.uint16))
-                np.testing.assert_array_equal(d.read(output, q.shape, np.uint16), reference)
+                assert_bf16_match(d.read(output, q.shape, np.uint16), reference)
 
     def test_short_attention_scores_follow_mlx_summation_order(self):
         import mlx.core as mx
@@ -327,7 +363,10 @@ class StageTest(unittest.TestCase):
                     out = d.alloc(tokens * 2)
                     d.op(f"vocab_project_q6_{kernel}", [hidden, *head, out], [row, tokens], (groups, 1, 1), width)
                     d.run()
-                    np.testing.assert_array_equal(d.read(out, (tokens,), np.uint16), expected[row])
+                    if kernel == "nax":
+                        assert_bf16_match(d.read(out, (tokens,), np.uint16), expected[row])
+                    else:
+                        np.testing.assert_array_equal(d.read(out, (tokens,), np.uint16), expected[row])
 
     def test_recurrent_checkpoints_match_each_single_row_state(self):
         d = self.d
@@ -558,7 +597,7 @@ class StageTest(unittest.TestCase):
                 d.run_range(begin, end, d.plan(begin, end))
                 expected = mx.quantized_matmul(x[:rows], *quant, transpose=True,
                                                group_size=128, bits=8)
-                np.testing.assert_array_equal(
+                assert_bf16_match(
                     d.read(output, (32, 2048), np.uint16)[:rows],
                     np.asarray(expected.view(mx.uint16)),
                 )
@@ -846,7 +885,8 @@ class StageTest(unittest.TestCase):
             self.assertEqual(np.unique(mapping).size, 24)
             self.assertEqual(d.read(used, (1,), "uint32")[0], 256)
             np.testing.assert_array_equal(
-                d.read(runs, (9,), "uint32"), [8, *(np.arange(8) | 1 << 24)]
+                d.read(runs, (9,), "uint32"),
+                [8, *(np.arange(8) | (1 << 24) | (((32 - rows) >> 3) << 28))],
             )
             recovered = d.read(packed, (256, 2048), "uint16")[mapping]
             np.testing.assert_array_equal(
@@ -889,9 +929,12 @@ class StageTest(unittest.TestCase):
                 bases = np.cumsum(np.r_[0, tiles[:-1]], dtype=np.uint32)
                 owner = np.repeat(np.arange(256), tiles)
                 runs = []
-                for start, length in zip(bases.tolist(), tiles.tolist()):
+                for start, length, cnt in zip(bases.tolist(), tiles.tolist(), counts.tolist()):
                     for j in range(0, length, 64 // size):
-                        runs.append((start + j) | (min(64 // size, length - j) << 24))
+                        ntiles = min(64 // size, length - j)
+                        run_rows = min(ntiles * size, cnt - j * size)
+                        trim8 = (ntiles * size - run_rows) >> 3
+                        runs.append((start + j) | (ntiles << 24) | (trim8 << 28))
                 expected = [bases * size, owner, [len(owner) * size], [len(runs), *runs]]
                 # A trailing sentinel also catches past-the-end writes for
                 # the empty final expert and the all-empty dispatch.
@@ -920,7 +963,7 @@ class StageTest(unittest.TestCase):
         d.run()
         self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 96)
         first = 3 * np.arange(8)
-        expected = np.stack([first | 2 << 24, first + 2 | 1 << 24], axis=1)
+        expected = np.stack([first | 2 << 24, first + 2 | 1 << 24 | 3 << 28], axis=1)
         np.testing.assert_array_equal(
             d.read(runs, (17,), "uint32"), [16, *expected.ravel()]
         )
@@ -934,7 +977,7 @@ class StageTest(unittest.TestCase):
         d.run_range(begin, d.count())
         self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 80)
         first = 5 * np.arange(8)
-        expected = np.stack([first | 4 << 24, first + 4 | 1 << 24], axis=1)
+        expected = np.stack([first | 4 << 24, first + 4 | 1 << 24 | 1 << 28], axis=1)
         np.testing.assert_array_equal(
             d.read(runs, (17,), "uint32"), [16, *expected.ravel()]
         )
@@ -1072,8 +1115,13 @@ class StageTest(unittest.TestCase):
         tiles = (counts + 15) // 16
         bases = np.cumsum(tiles) - tiles
         np.testing.assert_array_equal(owner[:-1], np.repeat(np.arange(e), tiles))
-        expected = [int(base + j) | (min(4, int(count) - j) << 24)
-                    for base, count in zip(bases, tiles) for j in range(0, count, 4)]
+        expected = [
+            int(base + j)
+            | (min(4, int(count) - j) << 24)
+            | (((min(4, int(count) - j) * 16 - min(min(4, int(count) - j) * 16, int(cnt) - j * 16)) >> 3) << 28)
+            for base, count, cnt in zip(bases, tiles, counts)
+            for j in range(0, count, 4)
+        ]
         np.testing.assert_array_equal(runs[:-1], [bound, *expected])
         np.testing.assert_array_equal(owner[pos[:-1] // 16], ids.ravel())
         np.testing.assert_array_equal(source[pos[:-1]], np.arange(slots) // top)
@@ -1303,7 +1351,7 @@ class StageTest(unittest.TestCase):
             self.assertGreater(np.unique(expected).size, rows * 1000)
             actual = d.read(new, (rows, 16, 258), "uint32")
             for name, part in (("peak", 256), ("sum", 257), ("values", slice(256))):
-                np.testing.assert_array_equal(
+                assert_f32_bits_match(
                     actual[..., part], expected[..., part], f"{name} {past} {rows}"
                 )
 
@@ -1411,7 +1459,7 @@ class StageTest(unittest.TestCase):
             output = stage.short_dense_attention(self.d.upload(q), self.d.upload(qgate), cache, total - rows)
             self.d.run_range(begin, self.d.count())
             actual = self.d.read(output, (rows, 16, 256), "uint16")
-            np.testing.assert_array_equal(actual, np.asarray(expected.view(mx.uint16)))
+            assert_bf16_match(actual, np.asarray(expected.view(mx.uint16)))
 
     def test_attention_cache_append_and_rewind(self):
         d = self.d

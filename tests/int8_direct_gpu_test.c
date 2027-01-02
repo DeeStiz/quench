@@ -275,7 +275,7 @@ static void experts(uint32_t k, uint32_t n, uint32_t mode) {
         }
       }
     }
-    if (r >= (runs[1] >> 24) * tile)
+    if (r >= ((runs[1] >> 24) & 0xfu) * tile)
       continue;
     for (uint32_t g = 0; g < k / G; ++g)
       b[g] = pack(in + (size_t)r * k + g * G);
@@ -288,7 +288,7 @@ static void experts(uint32_t k, uint32_t n, uint32_t mode) {
   }
   assert(near * 20 < checked);
   unwritten(glu, (size_t)capacity * n, (size_t)n * GUARD);
-  unwritten(out, (size_t)(runs[1] >> 24) * tile * n, (size_t)n * GUARD);
+  unwritten(out, (size_t)((runs[1] >> 24) & 0xfu) * tile * n, (size_t)n * GUARD);
   printf("experts k %4u n %3u runs of %u: %zu outputs match, %zu folds differ in the last bits\n", k, n,
          tile, checked, near);
   free(b);

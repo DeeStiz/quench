@@ -270,7 +270,7 @@ int qd_moe_load_chunk(qd_expert_store *store, const qd_moe_map *m, uint32_t moe_
   int st = qd_expert_store_load(store, moe_layer, list, n, 1);
   if (!st) {
     for (uint32_t i = 0; i < n; ++i) {
-      uint32_t run = runs[1u + i], first = run & 0xffffffu, tiles = run >> 24;
+      uint32_t run = runs[1u + i], first = run & 0xffffffu, tiles = (run >> 24) & 0xfu;
       uint32_t slot = slot_of(store, m, moe_layer, list[i]);
       for (uint32_t j = 0; j < tiles; ++j)
         owner[first + j] = slot;

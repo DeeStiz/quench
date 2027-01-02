@@ -392,7 +392,7 @@ inline void staged(device const B *x, device const FileWord *codes,
                    device const FileBF16 *up_biases = nullptr) {
   uint k = p[0], n = p[1], m = p[2], group = p[3], parts = p[5];
   uint begin = g.z * (k / parts), end = begin + k / parts;
-  uint col = g.x * 64, row = g.y * ROWS, limit, expert = 0;
+  uint col = g.x * 64, row = g.y * ROWS, limit, expert = 0, trim8 = 0;
   if (p[4]) {
     if (g.y >= runs[0])
       return;
@@ -400,17 +400,19 @@ inline void staged(device const B *x, device const FileWord *codes,
     uint tile_rows = p[4] == 2 ? 16 : 32;
     uint first_tile = run & 0xffffffu;
     row = first_tile * tile_rows;
-    limit = (run >> 24) * tile_rows;
+    limit = ((run >> 24) & 0xfu) * tile_rows;
+    trim8 = (run >> 28) & 0x3u;
     expert = owner[first_tile];
   } else {
     limit = min(ROWS, m - row);
   }
 
 #ifdef QD_MMA_TILES
-  // Each SIMD group takes 16 channels of 64 rows. Nothing here tells a run's
-  // padding from its rows, so all of them are computed.
+  // Each SIMD group takes 16 channels of 64 rows. Skip trailing 8-row padding
+  // blocks marked by trim8 in the run entry.
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
   uint skip = sg / 4 * 64;
-  if (skip >= limit)
+  if (skip >= real_limit)
     return;
   row += skip;
   col += sg % 4 * 16;
@@ -421,7 +423,7 @@ inline void staged(device const B *x, device const FileWord *codes,
   for (uint c = 0; c < 16; c += 8)                                             \
   glu_blocks<N, GLU_BF16>(x, FirstRows{m}, w, up, (device B *)out, n, k,       \
                           group, row + done * 8, bank, col + c, lane)
-    BLOCK_PASSES((min(limit - skip, 64u) + 7) / 8, PASS)
+    BLOCK_PASSES((min(real_limit - skip, 64u) + 7) / 8, PASS)
 #undef PASS
   } else {
     bool partial = parts > 1;
@@ -430,7 +432,7 @@ inline void staged(device const B *x, device const FileWord *codes,
 #define PASS(N)                                                                \
   linear_blocks<N>(x, FirstRows{m}, w, out, n, partial, k, group, begin, end,  \
                    row + done * 8, bank, col, lane)
-    BLOCK_PASSES((min(limit - skip, 64u) + 7) / 8, PASS)
+    BLOCK_PASSES((min(real_limit - skip, 64u) + 7) / 8, PASS)
 #undef PASS
   }
 #else
@@ -1189,7 +1191,7 @@ kernel void affine_staged_glu_dual32(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint k = p[0], n = p[1], m = p[2], group = p[3];
-  uint col = g.x * 32, row = g.y * 64, limit, expert = 0;
+  uint col = g.x * 32, row = g.y * 64, limit, expert = 0, trim8 = 0;
   if constexpr (DENSE) {
     limit = 64;
   } else if (p[4]) {
@@ -1199,7 +1201,8 @@ kernel void affine_staged_glu_dual32(
     uint tile_rows = p[4] == 2 ? 16 : 32;
     uint first_tile = run & 0xffffffu;
     row = first_tile * tile_rows;
-    limit = (run >> 24) * tile_rows;
+    limit = ((run >> 24) & 0xfu) * tile_rows;
+    trim8 = (run >> 28) & 0x3u;
     expert = owner[first_tile];
   } else {
     limit = min(64u, m - row);
@@ -1226,13 +1229,14 @@ kernel void affine_staged_glu_dual32(
       scale = float2(((device const float *)gate_scales)[expert],
                      ((device const float *)up_scales)[expert]);
 #ifdef QD_MMA_TILES
-  // Row 0 fills the end of a run's last tile, and a token picks an expert at
-  // most once. Two zeros in a row are therefore padding from the second on,
-  // and an 8-row block that starts there needs no output.
+  // Skip trailing 8-row padding blocks marked by trim8, then fall back to
+  // checking zero-padded source rows for callers that leave trim8 unset.
   uint used = (limit + 7) / 8;
-  if (!DENSE && p[4])
+  if (!DENSE && p[4]) {
+    used = trim8 < used ? used - trim8 : 1u;
     while (used > 1 && !(source[row + used * 8 - 9] | source[row + used * 8 - 8]))
       --used;
+  }
 #define PASS(N)                                                                \
   glu_blocks<N, ACTIVATION>(                                                   \
       x, MappedRows<DENSE>{source}, Affine<GATE, FileBF16>{gate, gate_scales, gate_biases}, \

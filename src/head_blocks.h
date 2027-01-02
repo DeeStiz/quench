@@ -38,13 +38,14 @@ template <uint CHANNELS, typename SOURCE>
 inline void attend_head(device const B *query, device const B *keys,
                         device const B *values, SOURCE source, uint first,
                         uint limit, float scale, uint2 at,
-                        thread HeadSums<CHANNELS> &sums) {
+                        thread HeadSums<CHANNELS> &sums,
+                        float init_peak = -INFINITY, float init_mass = 0.f) {
   constexpr uint KEYS = 2; // blocks per step. Three or more spill on an M3 or M4.
 #pragma clang loop unroll(full)
   for (uint c = 0; c < CHANNELS / 8; ++c)
     sums.out[c] = simdgroup_float8x8(0);
-  sums.peak = -INFINITY;
-  sums.mass = 0;
+  sums.peak = init_peak;
+  sums.mass = init_mass;
 
   for (; first < limit; first += KEYS * 8) {
     simdgroup_float8x8 weight[KEYS]; // logits, then their exponentials

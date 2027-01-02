@@ -15,6 +15,14 @@ using namespace mpp::tensor_ops;
 
 #include "file_affine.h"
 #include "nvfp4.h"
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 ds_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+#endif
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -48,6 +56,7 @@ static inline float ds_sub8_sum(float v) {
   return v;
 }
 
+#ifndef QD_MMA_TILES
 static inline uint2 ds_frag_coord(uint lane) {
   uint quad = lane >> 2;
   return uint2(((quad & 2u) | (lane & 1u)) * 4u,
@@ -78,6 +87,7 @@ static inline void ds_mma_16x32x16(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
     c1[i] = acc[8u + i];
   }
 }
+#endif
 
 // ---- 1. Target hidden tap capture & DFlare fusion --------------------------
 
@@ -417,12 +427,22 @@ kernel void dspark_fold_q4_lm_head_q8(device const FileWord *lm_codes,
   uint v_blk = g.x * 64u;
   uint grp = g.y; // 0 .. rank/32 - 1 (32-col Q8 group)
   uint r_blk = grp * 32u;
-  uint2 at = ds_frag_coord(lane);
 
   threadgroup B w_sh[64u * DS_FOLD_STRIDE]; // 64 vocab rows x 32 K
   threadgroup B h_sh[32u * DS_FOLD_STRIDE]; // 32 rank cols x 32 K (transposed)
 
+#ifdef QD_MMA_TILES
+  uint2 at = ds_block_coord(lane);
+  simdgroup_float8x8 acc[2][4];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < 2u; ++r)
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      acc[r][c] = simdgroup_float8x8(0.0f);
+#else
+  uint2 at = ds_frag_coord(lane);
   F8 c0 = F8(0.0f), c1 = F8(0.0f);
+#endif
 
   // Cooperative tile load mapping (128 threads):
   //   w_sh: 64 rows x 32 K -> ch = tid >> 1 (0..63), kw = (tid & 1) * 16 (0 or 16)
@@ -461,8 +481,34 @@ kernel void dspark_fold_q4_lm_head_q8(device const FileWord *lm_codes,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. NAX 16x32x16 MMA (2 steps of ks = 0, 16).
+    // 3. Matrix multiply over the staged 32-K tile.
     uint v_sg = sg * 16u;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+    for (uint s = 0; s < 4u; ++s) {
+      uint ks = s * 8u;
+      threadgroup const B *ap0 = w_sh + (v_sg + at.y) * DS_FOLD_STRIDE + ks + at.x;
+      threadgroup const B *ap1 = ap0 + 8u * DS_FOLD_STRIDE;
+      simdgroup_float8x8 a0, a1;
+      a0.thread_elements()[0] = float(ap0[0]);
+      a0.thread_elements()[1] = float(ap0[1]);
+      a1.thread_elements()[0] = float(ap1[0]);
+      a1.thread_elements()[1] = float(ap1[1]);
+      simdgroup_float8x8 b[4];
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        threadgroup const B *bp = h_sh + (c * 8u + at.x) * DS_FOLD_STRIDE + ks + at.y;
+        b[c].thread_elements()[0] = float(bp[0]);
+        b[c].thread_elements()[1] = float(bp[DS_FOLD_STRIDE]);
+      }
+      simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        simdgroup_multiply_accumulate(acc[0][c], a0, b[c], acc[0][c]);
+        simdgroup_multiply_accumulate(acc[1][c], a1, b[c], acc[1][c]);
+      }
+    }
+#else
 #pragma clang loop unroll(full)
     for (uint s = 0; s < 2u; ++s) {
       uint ks = s * 16u;
@@ -478,11 +524,41 @@ kernel void dspark_fold_q4_lm_head_q8(device const FileWord *lm_codes,
                  *(threadgroup const B4 *)(bp1 + 8u * DS_FOLD_STRIDE));
       ds_mma_16x32x16(c0, c1, a, b0, b1);
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // Quantize each of the 2 rows owned by this lane (at.y and at.y + 8) across
   // all 32 columns using 4-lane shuffle (lanes differing in xor 1 and xor 8).
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    uint v_idx = v_blk + sg * 16u + at.y + h * 8u;
+    if (v_idx >= V)
+      continue;
+    float amax = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      amax = max(amax, max(fabs(acc[h][c].thread_elements()[0]),
+                           fabs(acc[h][c].thread_elements()[1])));
+    amax = max(amax, simd_shuffle_xor(amax, 1));
+    amax = max(amax, simd_shuffle_xor(amax, 8));
+    float sc = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+    device uchar *dst = fold_q8 + ulong(v_idx) * row_stride;
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      float v0 = acc[h][c].thread_elements()[0];
+      float v1 = acc[h][c].thread_elements()[1];
+      device char *qdst = (device char *)(dst + r_blk + c * 8u + at.x);
+      qdst[0] = char(clamp(rint(v0 * inv), -127.0f, 127.0f));
+      qdst[1] = char(clamp(rint(v1 * inv), -127.0f, 127.0f));
+    }
+    if (at.x == 0u)
+      *(device half *)(dst + rank + grp * 2u) = half(sc);
+  }
+#else
 #pragma clang loop unroll(full)
   for (uint h = 0; h < 2u; ++h) {
     uint v_idx = v_blk + sg * 16u + at.y + h * 8u;
@@ -507,6 +583,7 @@ kernel void dspark_fold_q4_lm_head_q8(device const FileWord *lm_codes,
     if (at.x == 0u)
       *(device half *)(dst + rank + grp * 2u) = half(sc);
   }
+#endif
 }
 
 // ---- 4. Markov RNN Head (context + recurrent step + fused vocab projection) -

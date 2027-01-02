@@ -195,14 +195,18 @@ def expert_plan(groups, tile, gap=0, bound=None):
     for expert, tokens in groups:
         first, tiles = len(owner), -(-len(tokens) // tile)
         real.append(((int(expert), 0, 1), first * tile, tokens))
-        runs += [first + j | min(64 // tile, tiles - j) << 24 for j in range(0, tiles, 64 // tile)]
+        for j in range(0, tiles, 64 // tile):
+            ntiles = min(64 // tile, tiles - j)
+            run_rows = min(ntiles * tile, len(tokens) - j * tile)
+            trim8 = (ntiles * tile - run_rows) >> 3
+            runs.append((first + j) | (ntiles << 24) | (trim8 << 28))
         owner += [expert] * tiles + [0] * gap
         source.append(np.pad(tokens, (0, (tiles + gap) * tile - len(tokens))))
     source = np.concatenate(source).astype(np.uint32)
     scheduled = np.zeros(len(source), bool)
     for run in runs:
         first = (run & 0xFFFFFF) * tile
-        scheduled[first : first + (run >> 24) * tile] = True
+        scheduled[first : first + ((run >> 24) & 0xF) * tile] = True
     # Entries past runs[0] name the first tile, a gap, so using one shows.
     bound = bound or len(runs) + 2
     entries = [len(runs), *runs, *[1 << 24] * (bound - len(runs))]
@@ -253,7 +257,7 @@ def validate(shape, plan, tokens):
     count = int(plan.runs[0]) if plan.mode else 0
     tile = 32 // plan.mode if plan.mode else 16
     runs = plan.runs[1 : count + 1]
-    ends = ((runs & 0xFFFFFF) + (runs >> 24)) * tile
+    ends = ((runs & 0xFFFFFF) + ((runs >> 24) & 0xF)) * tile
     if (len(plan.source) % 16 and not is_glimmer(shape) or plan.source.max() >= tokens
             or plan.owner.max() >= shape.experts or shape.k % (64 * plan.parts)
             or count > plan.bound or plan.mode and len(plan.runs) != plan.bound + 1

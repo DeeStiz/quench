@@ -8332,3 +8332,40 @@ gained 7.7% in decode while the whole-file edit lost 5.7% and record
 copying lost 3.0%. Another two 25-command streams compared the final
 opt-in against the original with `rows` and matched, including both
 interrupted continuations. Production remained offline.
+
+## Direct 8×8 MMA across all `PORTABLE_TILES` shaders and `trim8` padding skip
+
+January 2, 2027 (48 GiB M5 Max, macOS 27.3, `stages-mma.metallib` vs baseline `b8ef3ada` `stages-mma.metallib` and native `stages.metallib`).
+
+Prior to this change, 15 of the 20 `PORTABLE_TILES` shaders in `build/stages-mma.metallib` still fell back to scalar `qd_simd_tile` (`QD_TILE`) emulation on M1–M4 GPUs, and expert-grouped `runs` tables carried no real row count so `affine_staged_*` and `nemochonk_moe` computed trailing padding rows. Converting all remaining `PORTABLE_TILES` shaders (`ple`, `vocabulary`, `qwen4_tile`, `quant_decode`, `latent_attention`, `dspark`, `nemochonk_attn`, `sparse_indexed_attn.h`, `inkling2`, `nemochonk_moe`, `kv_attention`, `decoder_attention`, `exl3`, `audio_dsp`, `int8_direct`) to direct 8×8 `simdgroup_float8x8` (and `simdgroup_half8x8 × simdgroup_half8x8 → simdgroup_float8x8` in `qa_conv2d_fast`) MMA and packing `trim8` (trailing 8-row padding blocks) into bits `28..29` of expert `runs` entries removes the remaining `QD_TILE` emulation from `stages-mma.metallib`.
+
+Offline compilation (`xcrun metal-tt`) translated all 1,799 kernels across M1, M2, M3, M4 and M5 Max. On the 48 GiB M5 Max in an exclusive GPU window (thermal state 0, synthetic inputs; M1–M4 wall-clock timings remain unmeasured locally):
+
+- `quench check --kernels`: 14/14 groups passed on `native`, `portable` and `mma` (`affine_short_nax_fast_q4` `253.83 -> 5.38 µs` vs portable, `affine_staged_q4` `1872.54 -> 16.25 µs`, `affine_staged_q4_glu` `3824.71 -> 23.71 µs`, `attention_dense_staged` `1680.92 -> 26.67 µs`, `affine_staged_q4_glu_dual32` `1230.54 -> 15.50 µs`).
+- `tests/stage_test.py`: 59/59 passed bit-exact on `stages.metallib` and 58/58 (1 skip) passed within rounding on `stages-mma.metallib`.
+- `tests/exl3_gpu_test.py --lib build/stages-mma.metallib`: passed across books 0–2 (`2.5`–`8 bpw`, `1/3/9/16/65` rows, mixed and grouped experts, PLE, F16).
+- `tests/audio_dsp_test.py build/audio.dylib gpu build/stages-mma.metallib`: passed all 13 ordinary/transposed conv shapes within `3.49e-7` relative to float64.
+- `tests/matrix_kernels_test.py` and `tests/matrix_attention_test.py`: matched FP32/FP64 rounding-alone error on `affine_staged_q4`, `affine_staged_q4_glu_dual32`, `affine_staged_q8` and all 8 prompt attention kernels.
+- Isolated GPU kernel medians on M5 Max (`stages-mma.metallib` baseline `b8ef3ada` → new direct 8×8 MMA, 54/54 parity checks passed):
+
+| Kernel | Old MMA (µs) | New MMA (µs) | Speedup | Max rel RMS vs native |
+| --- | ---: | ---: | ---: | ---: |
+| `decoder_prefill_64` | 780.8 | 30.0 | 25.99× | `1.37e-3` |
+| `decoder_f16_linear_nax` (r=7) | 1149.8 | 47.1 | 24.43× | `1.29e-8` |
+| `vocab_project_q6_nax` | 216.2 | 8.9 | 24.37× | `2.58e-3` |
+| `q4x_attn_selected_bf16` | 706.1 | 44.1 | 16.02× | `8.24e-4` |
+| `nca_attend_tiled` (G=16) | 716.4 | 52.5 | 13.65× | `8.40e-4` |
+| `qt_hc_down` (r=7) | 1351.6 | 101.2 | 13.35× | `9.94e-4` |
+| `latent_prefill_256` | 429.7 | 33.9 | 12.66× | `1.38e-3` |
+| `kv_flash_prefill_d128_bf16` | 1014.0 | 88.7 | 11.43× | `1.34e-3` |
+| `latent_prefill` (512) | 800.6 | 75.0 | 10.68× | `1.37e-3` |
+| `kv_flash_prefill_d128_{q4,q8,k8v4}` | 1031–1046 | 99.6–102.7 | 10.16–10.36× | `1.37e-3` |
+| `quant_bf16_glu_nax` | 681.3 | 73.2 | 9.31× | `3.12e-6` |
+| `vocab_project_q6_nax_batch_r{5,7,8}` | 310–318 | 36.0–36.4 | 8.59–8.78× | `3.60e-5` |
+| `dspark_fold_q4_lm_head_q8` | 362.1 | 45.6 | 7.94× | `0` |
+| `ink_moe_nvfp4_{glu,down}_grouped` | 727 / 108 | 140 / 15.6 | 5.21–6.90× | `0` |
+| `affine_short_nax_fast_q{3,4,5,6,8}` | 58–276 | 10.1–57.9 | 4.49–6.47× | `1.19e-5` |
+| `ink_moe_mxfp8_{glu,down}_grouped` | 729 / 201 | 138 / 37.1 | 5.27–5.40× | `9.6e-17` |
+| `ncm_expert_mm_mxfp4` / `expert_down_mxfp4_mm` | 701 / 691 | 143 / 143 | 4.83–4.89× | `1.17e-8` |
+| `affine_staged_q4` (256E, 64 tok, `trim8`) | 536.3 | 331.4 | 1.62× | `2.60e-3` |
+

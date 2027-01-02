@@ -20,6 +20,49 @@ typedef bfloat B;
 typedef vec<B, 4> B4;
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 ink_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+
+// Multiply up to 16 rows (2 x 8) by 32 channels (4 x 8) over a 32-wide K tile
+// staged in threadgroup memory [32][stride]. When has1 is false (<= 8 rows),
+// the second 8-row block is skipped completely.
+static inline void ink_mma_k32(device const B *xp0, device const B *xp1,
+                               bool v0, bool v1, bool has1, uint k,
+                               threadgroup const B *w_sh, uint stride,
+                               uint2 at, thread simdgroup_float8x8 (&acc0)[4],
+                               thread simdgroup_float8x8 (&acc1)[4]) {
+#pragma clang loop unroll(full)
+  for (uint s = 0; s < 4u; ++s) {
+    uint ks = s * 8u;
+    simdgroup_float8x8 a0, a1;
+    a0.thread_elements()[0] = v0 ? float(xp0[k + ks]) : 0.0f;
+    a0.thread_elements()[1] = v0 ? float(xp0[k + ks + 1u]) : 0.0f;
+    if (has1) {
+      a1.thread_elements()[0] = v1 ? float(xp1[k + ks]) : 0.0f;
+      a1.thread_elements()[1] = v1 ? float(xp1[k + ks + 1u]) : 0.0f;
+    }
+    simdgroup_float8x8 b[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      threadgroup const B *wp = w_sh + (c * 8u + at.x) * stride + ks + at.y;
+      b[c].thread_elements()[0] = float(wp[0]);
+      b[c].thread_elements()[1] = float(wp[stride]);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      simdgroup_multiply_accumulate(acc0[c], a0, b[c], acc0[c]);
+      if (has1)
+        simdgroup_multiply_accumulate(acc1[c], a1, b[c], acc1[c]);
+    }
+  }
+}
+#endif
 #define PARAM constant uint *p [[buffer(15)]]
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -1479,7 +1522,11 @@ kernel void ink_moe_nvfp4_glu_grouped(device const B *x,
   ulong exp_w_base = ulong(expert) * I * (H >> 1);
   ulong exp_s_base = ulong(expert) * I * groups;
   float gs2_e = gs2[expert], us2_e = us2[expert];
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
+#else
   uint2 at = ink_frag_coord(lane);
+#endif
 
   // Thread mapping for cooperative 32x32 weight tile load:
   // ch = tid >> 2 (0..31), k_off = (tid & 3) * 8 (0, 8, 16, 24).
@@ -1505,8 +1552,16 @@ kernel void ink_moe_nvfp4_glu_grouped(device const B *x,
     device const B *xp0 = x + ulong(row0) * H + at.x;
     device const B *xp1 = x + ulong(row1) * H + at.x;
     bool active = m_base < end;
-
+#ifdef QD_MMA_TILES
+    bool has1 = m_base + 8u < end;
+    simdgroup_float8x8 g0[4], g1[4], u0[4], u1[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      g0[c] = g1[c] = u0[c] = u1[c] = simdgroup_float8x8(0.0f);
+    }
+#else
     F8 g0 = F8(0.0f), g1 = F8(0.0f), u0 = F8(0.0f), u1 = F8(0.0f);
+#endif
 
     for (uint k = 0; k < H; k += 32u) {
       uint kk = k + k_off;
@@ -1526,6 +1581,10 @@ kernel void ink_moe_nvfp4_glu_grouped(device const B *x,
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (active) {
+#ifdef QD_MMA_TILES
+        ink_mma_k32(xp0, xp1, v0, v1, has1, k, gw_sh, INK_W_STRIDE, at, g0, g1);
+        ink_mma_k32(xp0, xp1, v0, v1, has1, k, uw_sh, INK_W_STRIDE, at, u0, u1);
+#else
 #pragma clang loop unroll(full)
         for (uint s = 0; s < 2u; ++s) {
           uint ks = s * 16u;
@@ -1549,25 +1608,46 @@ kernel void ink_moe_nvfp4_glu_grouped(device const B *x,
                       *(threadgroup const B4 *)(ut1 + 8u * INK_W_STRIDE));
           ink_mma_16x32x16(u0, u1, a, ub0, ub1);
         }
+#endif
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (v0) {
       device B *dst0 = mid + ulong(slot0) * I + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst0[c * 8u] = B(softcapped_swiglu(g0[c].thread_elements()[0] * gs2_e,
+                                           u0[c].thread_elements()[0] * us2_e));
+        dst0[c * 8u + 1u] = B(softcapped_swiglu(g0[c].thread_elements()[1] * gs2_e,
+                                                u0[c].thread_elements()[1] * us2_e));
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst0[c] = B(softcapped_swiglu(g0[c] * gs2_e, u0[c] * us2_e));
         dst0[16u + c] = B(softcapped_swiglu(g1[c] * gs2_e, u1[c] * us2_e));
       }
+#endif
     }
     if (v1) {
       device B *dst1 = mid + ulong(slot1) * I + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst1[c * 8u] = B(softcapped_swiglu(g1[c].thread_elements()[0] * gs2_e,
+                                           u1[c].thread_elements()[0] * us2_e));
+        dst1[c * 8u + 1u] = B(softcapped_swiglu(g1[c].thread_elements()[1] * gs2_e,
+                                                u1[c].thread_elements()[1] * us2_e));
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst1[c] = B(softcapped_swiglu(g0[4u + c] * gs2_e, u0[4u + c] * us2_e));
         dst1[16u + c] = B(softcapped_swiglu(g1[4u + c] * gs2_e, u1[4u + c] * us2_e));
       }
+#endif
     }
   }
 }
@@ -1593,7 +1673,11 @@ kernel void ink_moe_nvfp4_down_grouped(device const B *mid,
   ulong exp_w_base = ulong(expert) * H * (I >> 1);
   ulong exp_s_base = ulong(expert) * H * groups;
   float ds2_e = ds2[expert];
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
+#else
   uint2 at = ink_frag_coord(lane);
+#endif
 
   uint ch = tid >> 2;
   uint k_off = (tid & 3u) << 3;
@@ -1614,8 +1698,15 @@ kernel void ink_moe_nvfp4_down_grouped(device const B *mid,
     device const B *mp0 = mid + ulong(slot0) * I + at.x;
     device const B *mp1 = mid + ulong(slot1) * I + at.x;
     bool active = m_base < end;
-
+#ifdef QD_MMA_TILES
+    bool has1 = m_base + 8u < end;
+    simdgroup_float8x8 c0[4], c1[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      c0[c] = c1[c] = simdgroup_float8x8(0.0f);
+#else
     F8 c0 = F8(0.0f), c1 = F8(0.0f);
+#endif
 
     for (uint k = 0; k < I; k += 32u) {
       uint kk = k + k_off;
@@ -1629,6 +1720,9 @@ kernel void ink_moe_nvfp4_down_grouped(device const B *mid,
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (active) {
+#ifdef QD_MMA_TILES
+        ink_mma_k32(mp0, mp1, v0, v1, has1, k, w_sh, INK_W_STRIDE, at, c0, c1);
+#else
 #pragma clang loop unroll(full)
         for (uint s = 0; s < 2u; ++s) {
           uint ks = s * 16u;
@@ -1643,25 +1737,42 @@ kernel void ink_moe_nvfp4_down_grouped(device const B *mid,
                      *(threadgroup const B4 *)(wt1 + 8u * INK_W_STRIDE));
           ink_mma_16x32x16(c0, c1, a, b0, b1);
         }
+#endif
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (v0) {
       device B *dst0 = slot_out + ulong(slot0) * H + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst0[c * 8u] = B(c0[c].thread_elements()[0] * ds2_e);
+        dst0[c * 8u + 1u] = B(c0[c].thread_elements()[1] * ds2_e);
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst0[c] = B(c0[c] * ds2_e);
         dst0[16u + c] = B(c1[c] * ds2_e);
       }
+#endif
     }
     if (v1) {
       device B *dst1 = slot_out + ulong(slot1) * H + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst1[c * 8u] = B(c1[c].thread_elements()[0] * ds2_e);
+        dst1[c * 8u + 1u] = B(c1[c].thread_elements()[1] * ds2_e);
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst1[c] = B(c0[4u + c] * ds2_e);
         dst1[16u + c] = B(c1[4u + c] * ds2_e);
       }
+#endif
     }
   }
 }
@@ -1686,7 +1797,11 @@ kernel void ink_moe_mxfp8_glu_grouped(device const B *x,
   uint groups = H >> 5;
   ulong exp_w_base = ulong(expert) * I * H;
   ulong exp_s_base = ulong(expert) * I * groups;
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
+#else
   uint2 at = ink_frag_coord(lane);
+#endif
 
   uint ch = tid >> 2;
   uint k_off = (tid & 3u) << 3;
@@ -1710,8 +1825,15 @@ kernel void ink_moe_mxfp8_glu_grouped(device const B *x,
     device const B *xp0 = x + ulong(row0) * H + at.x;
     device const B *xp1 = x + ulong(row1) * H + at.x;
     bool active = m_base < end;
-
+#ifdef QD_MMA_TILES
+    bool has1 = m_base + 8u < end;
+    simdgroup_float8x8 g0[4], g1[4], u0[4], u1[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      g0[c] = g1[c] = u0[c] = u1[c] = simdgroup_float8x8(0.0f);
+#else
     F8 g0 = F8(0.0f), g1 = F8(0.0f), u0 = F8(0.0f), u1 = F8(0.0f);
+#endif
 
     for (uint k = 0; k < H; k += 32u) {
       uint gr = k >> 5;
@@ -1732,6 +1854,10 @@ kernel void ink_moe_mxfp8_glu_grouped(device const B *x,
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (active) {
+#ifdef QD_MMA_TILES
+        ink_mma_k32(xp0, xp1, v0, v1, has1, k, gw_sh, INK_W_STRIDE, at, g0, g1);
+        ink_mma_k32(xp0, xp1, v0, v1, has1, k, uw_sh, INK_W_STRIDE, at, u0, u1);
+#else
 #pragma clang loop unroll(full)
         for (uint s = 0; s < 2u; ++s) {
           uint ks = s * 16u;
@@ -1755,25 +1881,46 @@ kernel void ink_moe_mxfp8_glu_grouped(device const B *x,
                       *(threadgroup const B4 *)(ut1 + 8u * INK_W_STRIDE));
           ink_mma_16x32x16(u0, u1, a, ub0, ub1);
         }
+#endif
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (v0) {
       device B *dst0 = mid + ulong(slot0) * I + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst0[c * 8u] = B(softcapped_swiglu(g0[c].thread_elements()[0],
+                                           u0[c].thread_elements()[0]));
+        dst0[c * 8u + 1u] = B(softcapped_swiglu(g0[c].thread_elements()[1],
+                                                u0[c].thread_elements()[1]));
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst0[c] = B(softcapped_swiglu(g0[c], u0[c]));
         dst0[16u + c] = B(softcapped_swiglu(g1[c], u1[c]));
       }
+#endif
     }
     if (v1) {
       device B *dst1 = mid + ulong(slot1) * I + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst1[c * 8u] = B(softcapped_swiglu(g1[c].thread_elements()[0],
+                                           u1[c].thread_elements()[0]));
+        dst1[c * 8u + 1u] = B(softcapped_swiglu(g1[c].thread_elements()[1],
+                                                u1[c].thread_elements()[1]));
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst1[c] = B(softcapped_swiglu(g0[4u + c], u0[4u + c]));
         dst1[16u + c] = B(softcapped_swiglu(g1[4u + c], u1[4u + c]));
       }
+#endif
     }
   }
 }
@@ -1797,7 +1944,11 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
   uint groups = I >> 5;
   ulong exp_w_base = ulong(expert) * H * I;
   ulong exp_s_base = ulong(expert) * H * groups;
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
+#else
   uint2 at = ink_frag_coord(lane);
+#endif
 
   uint ch = tid >> 2;
   uint k_off = (tid & 3u) << 3;
@@ -1818,8 +1969,15 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
     device const B *mp0 = mid + ulong(slot0) * I + at.x;
     device const B *mp1 = mid + ulong(slot1) * I + at.x;
     bool active = m_base < end;
-
+#ifdef QD_MMA_TILES
+    bool has1 = m_base + 8u < end;
+    simdgroup_float8x8 c0[4], c1[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      c0[c] = c1[c] = simdgroup_float8x8(0.0f);
+#else
     F8 c0 = F8(0.0f), c1 = F8(0.0f);
+#endif
 
     for (uint k = 0; k < I; k += 32u) {
       uint gr = k >> 5;
@@ -1835,6 +1993,9 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (active) {
+#ifdef QD_MMA_TILES
+        ink_mma_k32(mp0, mp1, v0, v1, has1, k, w_sh, INK_W_STRIDE, at, c0, c1);
+#else
 #pragma clang loop unroll(full)
         for (uint s = 0; s < 2u; ++s) {
           uint ks = s * 16u;
@@ -1849,25 +2010,42 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
                      *(threadgroup const B4 *)(wt1 + 8u * INK_W_STRIDE));
           ink_mma_16x32x16(c0, c1, a, b0, b1);
         }
+#endif
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (v0) {
       device B *dst0 = slot_out + ulong(slot0) * H + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst0[c * 8u] = B(c0[c].thread_elements()[0]);
+        dst0[c * 8u + 1u] = B(c0[c].thread_elements()[1]);
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst0[c] = B(c0[c]);
         dst0[16u + c] = B(c1[c]);
       }
+#endif
     }
     if (v1) {
       device B *dst1 = slot_out + ulong(slot1) * H + col + at.x;
+#ifdef QD_MMA_TILES
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst1[c * 8u] = B(c1[c].thread_elements()[0]);
+        dst1[c * 8u + 1u] = B(c1[c].thread_elements()[1]);
+      }
+#else
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4u; ++c) {
         dst1[c] = B(c0[4u + c]);
         dst1[16u + c] = B(c1[4u + c]);
       }
+#endif
     }
   }
 }

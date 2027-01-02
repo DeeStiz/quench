@@ -159,9 +159,10 @@ static void run_case(qd_moe_kind kind, const char *prefix, const char *bank, uin
       }
     }
 
-    // Chunk load: 3 runs covering 2, 1, and 3 tiles.
+    // Chunk load: 3 runs covering 2, 1, and 3 tiles (with trim8 bits in upper nibble).
     uint32_t owner[6] = {experts - 1, experts - 1, 42, 5, 5, 5};
-    uint32_t runs[4] = {3, (0u | (2u << 24)), (2u | (1u << 24)), (3u | (3u << 24))};
+    uint32_t runs[4] = {3, (0u | (2u << 24) | (1u << 28)), (2u | (1u << 24) | (3u << 28)),
+                        (3u | (3u << 24))};
     uint32_t orig[3] = {experts - 1, 42, 5};
     CHECK(!qd_moe_load_chunk(store, &map, l, owner, runs, 8, err, sizeof err));
     CHECK(owner[0] == owner[1]);

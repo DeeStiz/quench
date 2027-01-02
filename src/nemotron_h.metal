@@ -591,8 +591,12 @@ kernel void nh_moe_plan(device const uint *ids, device uint *pos,
       uint tiles = tiles_sm[me];
       for (uint j = 0; j < tiles; ++j)
         owner[first + j] = me;
-      for (uint j = 0; j < tiles; j += 2u)
-        runs[1u + run0 + j / 2u] = (first + j) | (min(2u, tiles - j) << 24);
+      for (uint j = 0; j < tiles; j += 2u) {
+        uint nt = min(2u, tiles - j);
+        uint rr = min(nt * 32u, counts[pass] - j * 32u);
+        uint trim8 = (nt * 32u - rr) >> 3;
+        runs[1u + run0 + j / 2u] = (first + j) | (nt << 24) | (trim8 << 28);
+      }
       uint at = first * 32u;
       for (uint s = 0; s < S; ++s)
         if (ids[s] == me)

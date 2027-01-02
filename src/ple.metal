@@ -5,6 +5,212 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 #include "bf16_gate.h"
 #include "file_affine.h"
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 ple_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+
+// Unpack 8 consecutive quantized codes starting at 8-aligned `elem`.
+template <uint BITS>
+static inline void ple_codes8(device const FileWord *codes, ulong elem,
+                              thread uint (&q)[8]) {
+  if constexpr (BITS == 8u) {
+    uint w0 = uint(codes[elem >> 2]), w1 = uint(codes[(elem >> 2) + 1u]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+      q[i] = (w0 >> (i * 8u)) & 255u;
+      q[4u + i] = (w1 >> (i * 8u)) & 255u;
+    }
+  } else if constexpr (BITS == 4u) {
+    uint w = uint(codes[elem >> 3]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+      q[i] = (w >> (i * 4u)) & 15u;
+  } else {
+    device const uchar *p = (device const uchar *)codes + (elem >> 3) * BITS;
+    ulong raw = 0;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < BITS; ++i)
+      raw |= ulong(p[i]) << (i * 8u);
+    constexpr uint MASK = (1u << BITS) - 1u;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+      q[i] = uint((raw >> (i * BITS)) & MASK);
+  }
+}
+
+static inline void ple_codes8_dyn(device const FileWord *codes, ulong elem,
+                                  uint bits, thread uint (&q)[8]) {
+  uint mask = (1u << bits) - 1u;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i) {
+    ulong address = (elem + i) * bits;
+    uint shift = uint(address & 31ul);
+    ulong wi = address >> 5;
+    uint word = uint(codes[wi]) >> shift;
+    if (shift + bits > 32u)
+      word |= uint(codes[wi + 1ul]) << (32u - shift);
+    q[i] = word & mask;
+  }
+}
+
+struct PleUnpackDyn {
+  device const FileWord *codes;
+  device const FileBF16 *scales;
+  device const FileBF16 *biases;
+  uint k, bits, group_size;
+  void unpack(uint wrow, uint elem_k, thread float (&dst)[8]) const thread {
+    ulong elem = ulong(wrow) * k + elem_k;
+    uint q[8];
+    ple_codes8_dyn(codes, elem, bits, q);
+    ulong gr = elem / group_size;
+    float s = float(scales[gr]), b = float(biases[gr]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+      dst[i] = fma(float(q[i]), s, b);
+  }
+};
+
+template <uint BITS, typename TABLE> struct PleUnpackFast {
+  device const FileWord *codes;
+  device const TABLE *scales;
+  device const TABLE *biases;
+  uint k, gshift;
+  void unpack(uint wrow, uint elem_k, thread float (&dst)[8]) const thread {
+    ulong elem = ulong(wrow) * k + elem_k;
+    uint q[8];
+    ple_codes8<BITS>(codes, elem, q);
+    ulong gr = elem >> gshift;
+    float s = float(scales[gr]), b = float(biases[gr]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+      dst[i] = fma(float(q[i]), s, b);
+  }
+};
+
+template <typename TABLE> struct PleUnpackLut4 {
+  device const FileWord *codes;
+  device const TABLE *scales;
+  device const TABLE *biases;
+  const thread float *book;
+  uint k, gshift;
+  void unpack(uint wrow, uint elem_k, thread float (&dst)[8]) const thread {
+    ulong elem = ulong(wrow) * k + elem_k;
+    uint w = uint(codes[elem >> 3]);
+    ulong gr = elem >> gshift;
+    float s = float(scales[gr]), b = float(biases[gr]);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+      dst[i] = fma(book[(w >> (i * 4u)) & 15u], s, b);
+  }
+};
+
+// Direct 8x8 MMA short projection for M1-M4 (QD_MMA_TILES): 8 SIMD groups
+// split 32 output channels into 2 halves of 16 (ch_half = sg & 1) and K into
+// 4 parts (k_part = sg >> 1) in 32-element steps. When rows <= 8, only one
+// 8-row block runs.
+template <uint BLOCKS, typename Unpack8>
+static inline void ple_short_mma_blocks(device const bfloat *x,
+                                        device bfloat *out, uint k, uint n,
+                                        uint rows, uint col, uint sg, uint lane,
+                                        threadgroup float (&partial)[3][2][32][8],
+                                        thread const Unpack8 &unpack8) {
+  uint ch_half = sg & 1u;
+  uint k_part = sg >> 1;
+  uint2 at = ple_block_coord(lane);
+  uint c0 = col + ch_half * 16u + at.y;
+  uint c1 = col + ch_half * 16u + 8u + at.y;
+  uint wrow0 = min(c0, n - 1u);
+  uint wrow1 = min(c1, n - 1u);
+
+  simdgroup_float8x8 sum0[BLOCKS], sum1[BLOCKS];
+  uint x_off[BLOCKS][2];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < BLOCKS; ++r) {
+    sum0[r] = sum1[r] = simdgroup_float8x8(0.f);
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2u; ++e)
+      x_off[r][e] = min(r * 8u + at.x + e, rows - 1u) * k + at.y * 4u;
+  }
+
+  for (uint base = k_part * 32u; base < k; base += 128u) {
+    float wa[8], wb[8];
+    unpack8.unpack(wrow0, base + at.x * 4u, wa);
+    unpack8.unpack(wrow1, base + at.x * 4u, wb);
+    simdgroup_float8x8 w0[4], w1[4];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      w0[j].thread_elements()[0] = wa[j];
+      w0[j].thread_elements()[1] = wa[4u + j];
+      w1[j].thread_elements()[0] = wb[j];
+      w1[j].thread_elements()[1] = wb[4u + j];
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < BLOCKS; ++r) {
+      bfloat4 xv0 = *(device const bfloat4 *)(x + x_off[r][0] + base);
+      bfloat4 xv1 = *(device const bfloat4 *)(x + x_off[r][1] + base);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j) {
+        simdgroup_float8x8 right;
+        right.thread_elements()[0] = float(xv0[j]);
+        right.thread_elements()[1] = float(xv1[j]);
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_multiply_accumulate(sum0[r], w0[j], right, sum0[r]);
+        simdgroup_multiply_accumulate(sum1[r], w1[j], right, sum1[r]);
+      }
+    }
+  }
+
+  if (k_part) {
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < BLOCKS; ++r) {
+      partial[k_part - 1u][ch_half][lane][r * 4u + 0u] = sum0[r].thread_elements()[0];
+      partial[k_part - 1u][ch_half][lane][r * 4u + 1u] = sum0[r].thread_elements()[1];
+      partial[k_part - 1u][ch_half][lane][r * 4u + 2u] = sum1[r].thread_elements()[0];
+      partial[k_part - 1u][ch_half][lane][r * 4u + 3u] = sum1[r].thread_elements()[1];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (k_part == 0u) {
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < BLOCKS; ++r) {
+      float v0 = sum0[r].thread_elements()[0], v1 = sum0[r].thread_elements()[1];
+      float v2 = sum1[r].thread_elements()[0], v3 = sum1[r].thread_elements()[1];
+#pragma clang loop unroll(full)
+      for (uint z = 0; z < 3u; ++z) {
+        v0 += partial[z][ch_half][lane][r * 4u + 0u];
+        v1 += partial[z][ch_half][lane][r * 4u + 1u];
+        v2 += partial[z][ch_half][lane][r * 4u + 2u];
+        v3 += partial[z][ch_half][lane][r * 4u + 3u];
+      }
+      uint row0 = r * 8u + at.x, row1 = row0 + 1u;
+      if (row0 < rows) {
+        if (c0 < n) out[row0 * n + c0] = bfloat(v0);
+        if (c1 < n) out[row0 * n + c1] = bfloat(v2);
+      }
+      if (row1 < rows) {
+        if (c0 < n) out[row1 * n + c0] = bfloat(v1);
+        if (c1 < n) out[row1 * n + c1] = bfloat(v3);
+      }
+    }
+  }
+}
+
+template <typename Unpack8>
+static inline void ple_short_mma(device const bfloat *x, device bfloat *out,
+                                 uint k, uint n, uint rows, uint col, uint sg,
+                                 uint lane,
+                                 threadgroup float (&partial)[3][2][32][8],
+                                 thread const Unpack8 &unpack8) {
+  if (rows <= 8u)
+    ple_short_mma_blocks<1>(x, out, k, n, rows, col, sg, lane, partial, unpack8);
+  else
+    ple_short_mma_blocks<2>(x, out, k, n, rows, col, sg, lane, partial, unpack8);
+}
+#endif
 
 // MLX's affine_qmv_nax uses eight independent 128-wide K partitions and
 // rounds decoded weights to BF16 before each 16x32x16 tensor operation.
@@ -20,9 +226,14 @@ kernel void affine_short_nax(device const bfloat *x, device const FileWord *code
   x += first_row * k;
   out += first_row * n;
   rows = min(rows - first_row, 16u);
+  uint col = group.x * 32;
+#ifdef QD_MMA_TILES
+  threadgroup float partial[3][2][32][8];
+  PleUnpackDyn u = {codes, scales, biases, k, bits, group_size};
+  ple_short_mma(x, out, k, n, rows, col, sg, lane, partial, u);
+#else
   uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
   uint fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
-  uint col = group.x * 32;
   constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
                          matmul2d_descriptor::mode::multiply_accumulate);
   QD_TILE(spec, 16, true) mma;
@@ -68,6 +279,7 @@ kernel void affine_short_nax(device const bfloat *x, device const FileWord *code
       out[row * n + col + 16 * (i / 8) + fn + i % 4] = bfloat(sum);
     }
   }
+#endif
 }
 
 kernel void ple_dequantize(device const uint *packed, device const FileBF16 *weight_scale,
@@ -197,9 +409,14 @@ kernel void affine_short_nax_fast(device const bfloat *x,
   x += first_row * k;
   out += first_row * n;
   rows = min(rows - first_row, 16u);
+  uint col = group.x * 32u;
+#ifdef QD_MMA_TILES
+  threadgroup float partial[3][2][32][8];
+  PleUnpackFast<BITS, TABLE> u = {codes, scales, biases, k, ctz(group_size)};
+  ple_short_mma(x, out, k, n, rows, col, sg, lane, partial, u);
+#else
   uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
   uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
-  uint col = group.x * 32u;
   uint ngroups = k / group_size;
   uint steps_per_group = group_size >> 4; // 4 for group=64, 2 for group=32
   constexpr auto spec = matmul2d_descriptor(
@@ -311,6 +528,7 @@ kernel void affine_short_nax_fast(device const bfloat *x,
       out[row * n + col + 16u * (i / 8u) + fn + (i & 3u)] = bfloat(sum);
     }
   }
+#endif
 }
 #define AFFINE_SHORT(NAME, BITS, TABLE)                                          \
   template [[host_name(NAME)]] kernel void affine_short_nax_fast<BITS, TABLE>(    \
@@ -345,9 +563,18 @@ kernel void affine_short_nax_fast_lut4_impl(device const bfloat *x,
   x += first_row * k;
   out += first_row * n;
   rows = min(rows - first_row, 16u);
+  uint col = group.x * 32u;
+#ifdef QD_MMA_TILES
+  threadgroup float partial[3][2][32][8];
+  float book[16];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16u; ++i)
+    book[i] = float(lut[i]);
+  PleUnpackLut4<TABLE> u = {codes, scales, biases, book, k, ctz(group_size)};
+  ple_short_mma(x, out, k, n, rows, col, sg, lane, partial, u);
+#else
   uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
   uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
-  uint col = group.x * 32u;
   uint ngroups = k / group_size;
   uint steps_per_group = group_size >> 4;
   half book[16];
@@ -433,6 +660,7 @@ kernel void affine_short_nax_fast_lut4_impl(device const bfloat *x,
       out[row * n + col + 16u * (i / 8u) + fn + (i & 3u)] = bfloat(sum);
     }
   }
+#endif
 }
 template [[host_name("affine_short_nax_fast_lut4")]] kernel void
 affine_short_nax_fast_lut4_impl<FileBF16>(device const bfloat *, device const FileWord *,

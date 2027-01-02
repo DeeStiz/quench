@@ -8,6 +8,9 @@
 #include <metal_tensor>
 #include "mpp_accumulator.h"
 using namespace metal;
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+#endif
 
 #define QA_P constant uint *p [[buffer(15)]]
 
@@ -69,12 +72,80 @@ kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
     countT = KH, countF = KW;
   }
 
-  using namespace mpp::tensor_ops;
-  uint lane = tid & 31, quad = lane >> 2;
-  uint dx = ((quad & 2) | (lane & 1)) * 4, dy = (quad & 4) | ((lane >> 1) & 3);
   uint base = row0 + sg * 16;
   if (base >= M)
     return;
+  uint HR = (HO + SH - 1) / SH, WR = (WO + SW - 1) / SW;
+#ifdef QD_MMA_TILES
+  uint lane = tid & 31u;
+  uint2 at = uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+                   ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    uint pbase = base + pass * 8u;
+    if (pbase >= M)
+      break;
+    uint batch[2], t[2], f[2];
+    for (uint e = 0u; e < 2u; ++e) {
+      uint r = pbase + at.x + e;
+      batch[e] = r / (HT * WT);
+      t[e] = (r / WT) % HT;
+      f[e] = r % WT;
+    }
+    simdgroup_float8x8 acc[8];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j)
+      acc[j] = simdgroup_float8x8(0.0f);
+    for (uint mt = 0; mt < countT; ++mt) {
+      uint kt = firstT + stepT * mt;
+      for (uint mf = 0; mf < countF; ++mf) {
+        uint kf = firstF + stepF * mf;
+        long off[2];
+        for (uint e = 0u; e < 2u; ++e) {
+          int qt = int(t[e]) + shiftT + dirT * int(mt);
+          int qf = int(f[e]) + shiftF + dirF * int(mf);
+          off[e] = batch[e] < B && uint(qt) < H && uint(qf) < W
+                       ? long(((ulong(batch[e]) * H + uint(qt)) * W + uint(qf)) * Cin)
+                       : -1;
+        }
+        for (uint k = 0; k < Cin; k += 8u) {
+          simdgroup_half8x8 rhs;
+          rhs.thread_elements()[0] = off[0] < 0 ? half(0) : half(x[off[0] + k + at.y]);
+          rhs.thread_elements()[1] = off[1] < 0 ? half(0) : half(x[off[1] + k + at.y]);
+#pragma clang loop unroll(full)
+          for (uint j = 0; j < 8u; ++j) {
+            uint co = col0 + j * 8u + at.y;
+            ulong wi = ((ulong(co) * KH + kt) * KW + kf) * Cin + k + at.x;
+            simdgroup_half8x8 lhs;
+            lhs.thread_elements()[0] = half(w[wi]);
+            lhs.thread_elements()[1] = half(w[wi + 1u]);
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(acc[j], lhs, rhs, acc[j]);
+          }
+        }
+      }
+    }
+    for (uint e = 0u; e < 2u; ++e) {
+      if (batch[e] >= B)
+        continue;
+      uint ot = rt + SH * t[e], of = rf + SW * f[e];
+      ulong yi = ((ulong(batch[e]) * HO + ot) * WO + of) * Cout;
+      ulong si = ((ulong(batch[e]) * HR + t[e]) * WR + f[e]) * Cout;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8u; ++j) {
+        uint co = col0 + j * 8u + at.y;
+        float v = acc[j].thread_elements()[e];
+        if (flags & 2u)
+          v += bias[co];
+        if (flags & 4u)
+          v += res[si + co];
+        y[yi + co] = v;
+      }
+    }
+  }
+#else
+  using namespace mpp::tensor_ops;
+  uint lane = tid & 31, quad = lane >> 2;
+  uint dx = ((quad & 2) | (lane & 1)) * 4, dy = (quad & 4) | ((lane >> 1) & 3);
   uint batch[2], t[2], f[2];
   for (uint h = 0; h < 2; h++) {
     uint r = base + dy + 8 * h;
@@ -131,7 +202,6 @@ kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
       }
     }
   }
-  uint HR = (HO + SH - 1) / SH, WR = (WO + SW - 1) / SW;
   for (uint h = 0; h < 2; ++h) {
     if (batch[h] >= B)
       continue;
@@ -153,6 +223,7 @@ kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
       *(device float4 *)(y + yi + co) = v;
     }
   }
+#endif
 }
 
 kernel void qa_conv2d_f32(device const float *x [[buffer(0)]],

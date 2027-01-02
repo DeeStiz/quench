@@ -174,7 +174,7 @@ inline bool routed_run(device const uint *owner, device const uint *runs, uint i
   if (index >= runs[0])
     return false;
   uint tile = runs[1 + index] & 0xffffffu, rows = mode == 2 ? 16 : 32;
-  run = {tile * rows, (runs[1 + index] >> 24) * rows, owner[tile]};
+  run = {tile * rows, ((runs[1 + index] >> 24) & 0xfu) * rows, owner[tile]};
   return true;
 }
 

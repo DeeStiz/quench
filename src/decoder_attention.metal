@@ -3,6 +3,9 @@
 // values are BF16; caches are [positions, kv_heads, 64]. Scores, exponentials
 // and sums are FP32, with the softmax kept relative to the highest score so far.
 #include "kv_tiles.h"
+#ifdef QD_MMA_TILES
+#include "head_blocks.h"
+#endif
 
 #define DECODER_P constant uint *p [[buffer(15)]]
 #define DECODER_GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -190,6 +193,53 @@ inline void prefill_64(device const B *q, device const B *k, device const B *v,
     float inv = 1.0f / total;
     for (ushort i = 0; i < 64; ++i)
       out[(ulong(row) * heads + head) * 64 + i] = B(acc[i] * inv);
+  }
+}
+#elif defined(QD_MMA_TILES)
+// Causal 64-channel prompt attention in 8x8 SIMD-group blocks via head_blocks.h.
+// Each SIMD group processes its head's 16 rows in two 8-row passes with zero
+// threadgroup memory and zero register spill across M1..M4.
+struct DecoderRows64 {
+  uint past, count, row0, heads, stride, kv, window;
+  uint query(uint r) const { return (min(row0 + r, count - 1u) * heads) * 64u; }
+  uint key(uint i) const { return i * stride + kv; }
+  bool visible(uint r, uint i) const {
+    uint row = row0 + r;
+    if (row >= count)
+      return false;
+    uint pos = past + row;
+    return i >= first_visible(pos, window) && i <= pos;
+  }
+};
+
+template <bool SINKS>
+inline void prefill_64(device const B *q, device const B *k, device const B *v,
+                       device const B *sinks, device B *out, constant uint *p, uint3 g,
+                       uint sg, uint lane, uint simds) {
+  uint past = p[0], count = p[1], heads = p[2], kv_heads = p[3];
+  uint head = g.x * simds + sg, first = g.y * 16u;
+  uint window = SINKS ? p[4] : 0u;
+  uint stride = kv_heads * 64u, kv = head / (heads / kv_heads) * 64u;
+  uint2 at = block_coord(lane);
+  float sink_peak = SINKS ? float(sinks[head]) * KV_LOG2E : -INFINITY;
+  float sink_mass = SINKS ? 1.0f : 0.0f;
+  for (uint r0 = first; r0 < min(first + 16u, count); r0 += 8u) {
+    uint limit = past + min(r0 + 8u, count);
+    uint begin = first_visible(past + r0, window);
+    DecoderRows64 source = {past, count, r0, heads, stride, kv, window};
+    HeadSums<64> sums;
+    attend_head<64>(q + ulong(head) * 64u, k, v, source, begin, limit,
+                    SCALE * KV_LOG2E, at, sums, sink_peak, sink_mass);
+    uint row = r0 + at.y;
+    if (row >= count)
+      continue;
+    float inv = 1.0f / sums.mass;
+    device B *dst = out + (ulong(row) * heads + head) * 64u;
+#pragma clang loop unroll(full)
+    for (uint grp = 0; grp < 2u; ++grp)
+#pragma clang loop unroll(full)
+      for (uint e = 0; e < 2u; ++e)
+        *(device B4 *)(dst + grp * 32u + (at.x + e) * 4u) = B4(sums.channels(grp, e) * inv);
   }
 }
 #else
