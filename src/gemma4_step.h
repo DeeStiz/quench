@@ -14,6 +14,7 @@
 
 #include "gemma4_config.h"
 #include "gemma4_moe.h"
+#include "hardware.h"
 #include "step_ops.h"
 
 #include <stdint.h>
@@ -21,11 +22,18 @@
 enum {
   GEMMA4_STEP_ROWS = QD_STEP_ROWS,
   // Runs the keys of a row split into, whatever its position: a full layer's
-  // and a sliding layer's.
+  // and a sliding layer's (calibrated on a 40-core M5 Max).
   GEMMA4_STEP_GLOBAL_PARTS = 64,
   GEMMA4_STEP_LOCAL_PARTS = 16,
   GEMMA4_STEP_RECORD = 512 + 2, // F32 values a full layer keeps per head and run
 };
+
+static inline uint32_t gemma4_step_global_parts(uint32_t gpu_cores) {
+  return qd_hardware_scale_parts_pow2(GEMMA4_STEP_GLOBAL_PARTS, 8u, 128u, gpu_cores);
+}
+static inline uint32_t gemma4_step_local_parts(uint32_t gpu_cores) {
+  return qd_hardware_scale_parts_pow2(GEMMA4_STEP_LOCAL_PARTS, 4u, 32u, gpu_cores);
+}
 
 // The buffers of the per-layer inputs: the packed table rows of the step's
 // tokens, their indexes 0, 1, ..., and the inputs of every layer.
@@ -42,6 +50,7 @@ typedef struct {
   uint32_t logits, pairs, token;
   gemma4_input_buffers in;      // E2B and E4B only
   const gemma4_moe_scratch *moe; // 26B-A4B MoE only (NULL for dense)
+  uint32_t gpu_cores;            // 0: reference 40-core M5 Max split-K budget
 } gemma4_step_buffers;
 
 // Register the signatures (idempotent). gemma4_step_build also names kernels
@@ -56,6 +65,7 @@ int gemma4_step_formats(const gemma4_config *c, const gemma4_roles *r);
 
 // Bytes of the attention records of a step.
 uint64_t gemma4_step_part_bytes(const gemma4_config *c, uint32_t rows);
+uint64_t gemma4_step_part_bytes_for(const gemma4_config *c, uint32_t rows, uint32_t gpu_cores);
 
 // One row at pos, or with verify a block of 1 to GEMMA4_STEP_ROWS rows from
 // pos. Both leave capped logits and the greedy ID of every row.
@@ -95,5 +105,9 @@ void gemma4_step_attention(qd_graph *g, uint32_t query, uint32_t k_cache, uint32
                            uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
                            int full, uint32_t window, uint32_t pos, uint32_t slots,
                            uint32_t rows);
+void gemma4_step_attention_for(qd_graph *g, uint32_t query, uint32_t k_cache, uint32_t v_cache,
+                               uint32_t parts, uint32_t out, uint32_t heads, uint32_t kv_heads,
+                               int full, uint32_t window, uint32_t pos, uint32_t slots,
+                               uint32_t rows, uint32_t gpu_cores);
 
 #endif

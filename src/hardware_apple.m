@@ -1,12 +1,52 @@
 #include "hardware.h"
 
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
 #include <mach/mach.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint32_t read_core_count(io_registry_entry_t entry) {
+  if (!entry)
+    return 0;
+  CFTypeRef prop = IORegistryEntryCreateCFProperty(entry, CFSTR("gpu-core-count"),
+                                                   kCFAllocatorDefault, 0);
+  uint32_t cores = 0;
+  if (prop) {
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+      int64_t value = 0;
+      if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &value) && value > 0 &&
+          value <= 4096)
+        cores = (uint32_t)value;
+    }
+    CFRelease(prop);
+  }
+  return cores;
+}
+
+static uint32_t probe_gpu_cores(id<MTLDevice> gpu) {
+  uint32_t cores = 0;
+  if (gpu.registryID) {
+    io_service_t entry = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                     IORegistryEntryIDMatching(gpu.registryID));
+    if (entry) {
+      cores = read_core_count(entry);
+      IOObjectRelease(entry);
+    }
+  }
+  if (!cores) {
+    io_service_t entry = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                     IOServiceMatching("AGXAccelerator"));
+    if (entry) {
+      cores = read_core_count(entry);
+      IOObjectRelease(entry);
+    }
+  }
+  return cores;
+}
 
 int qd_hardware_probe_device(qd_hardware *h, void *metal_device) {
   @autoreleasepool {
@@ -33,6 +73,7 @@ int qd_hardware_probe_device(qd_hardware *h, void *metal_device) {
     h->metal4 = [gpu supportsFamily:MTLGPUFamilyMetal4] ? QD_HW_YES : QD_HW_NO;
     h->max_threads = (uint32_t)MIN(gpu.maxThreadsPerThreadgroup.width, UINT32_MAX);
     h->threadgroup_memory = (uint32_t)MIN(gpu.maxThreadgroupMemoryLength, UINT32_MAX);
+    h->gpu_cores = h->apple_family ? probe_gpu_cores(gpu) : 0;
     h->measured = 1;
     qd_hardware_apply_override(h);
     return 0;

@@ -162,8 +162,8 @@ static void gdp(step *s, const dory2_layer *l, const dory2_visit *v) {
 }
 
 // Threadgroups that split one row's keys, a power of two to keep the saved graphs few.
-static uint32_t split_keys(uint32_t span, uint32_t rows) {
-  uint32_t parts = mg15_decode_parts(span, rows, 0, 0), n = 1;
+static uint32_t split_keys(uint32_t span, uint32_t rows, uint32_t gpu_cores) {
+  uint32_t parts = mg15_decode_parts_for(span, rows, 0, 0, gpu_cores), n = 1;
   while (n < parts)
     n *= 2u;
   return n;
@@ -181,7 +181,7 @@ static void attention(step *s, const dory2_layer *l, const dory2_visit *v) {
     EMIT(&s->g, "mg15_prefill_global", B(s->q, v->a, v->b, s->context),
          B(s->start, rows, s->f->capacity, c->heads, c->kv_heads, 0), c->heads, up(rows, 16u), 1, 32);
   } else {
-    const uint32_t parts = split_keys(s->start + rows, s->verify ? 1u : rows);
+    const uint32_t parts = split_keys(s->start + rows, s->verify ? 1u : rows, s->f->gpu_cores);
     EMIT(&s->g, "mg15_global_gqa_parts", B(s->q, v->a, v->b, s->partial),
          B(s->start, parts, c->heads, c->kv_heads), c->heads, parts, rows, 32);
     EMIT(&s->g, "mg15_attn_merge", B(s->partial, s->context), B(parts, c->heads), c->heads, rows, 1,
@@ -245,7 +245,8 @@ static void take_scratch(step *s) {
   s->logits = s->k = take(f, m * (dory2_gates(c) > dory2_kv_dim(c) ? dory2_gates(c) : dory2_kv_dim(c)) * 2u);
   s->v = take(f, m * dory2_kv_dim(c) * 2u);
   if (s->rows < 16u)
-    s->partial = take(f, m * c->heads * split_keys(s->start + s->rows, s->verify ? 1u : s->rows) *
+    s->partial = take(f, m * c->heads *
+                             split_keys(s->start + s->rows, s->verify ? 1u : s->rows, f->gpu_cores) *
                              (DORY2_HEAD_DIM + 2u) * 4u);
 }
 

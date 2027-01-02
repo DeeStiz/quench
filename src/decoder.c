@@ -499,11 +499,17 @@ static int build(void *graph, uint32_t start, uint32_t rows, int output, qd_op *
 
 // ---- Decoding ---------------------------------------------------------------
 
+static uint32_t decoder_limit_copies(void *ctx, uint32_t start, uint32_t drafts) {
+  const decoder *e = ctx;
+  return qd_decoder_exl3_drafts_for(start, drafts, e->g.gpu_cores);
+}
+
 static int run_request(decoder *e, const qd_engine_request *q, uint32_t *out,
                        qd_engine_result *r) {
   const qd_rows_policy policy = {
       .name = e->family->display_name, .verify_rows = QD_DECODER_VERIFY_ROWS,
-      .limit_copies = e->g.c.exl3 || e->g.c.sliding_window ? qd_decoder_exl3_drafts : NULL,
+      .context = e,
+      .limit_copies = e->g.c.exl3 || e->g.c.sliding_window ? decoder_limit_copies : NULL,
       .scratch_bytes = &e->g.scratch.bytes,
   };
   return qd_rows_request(&e->run, &policy, q, out, r);
@@ -633,11 +639,14 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
     e->run.options.capacity = limit < 32768u ? limit : 32768u;
   if (e->run.options.capacity > limit)
     return EFAIL(e, "capacity %u exceeds %u positions", e->run.options.capacity, limit);
+  qd_hardware hw = {0};
+  int probed = !qd_hardware_probe(&hw);
   if (!e->run.options.chunk || e->run.options.chunk > QD_MAX_CHUNK)
-    e->run.options.chunk = 2048;
+    e->run.options.chunk = qd_hardware_default_chunk(2048u, probed ? &hw : NULL);
   if (e->run.options.chunk > e->run.options.capacity)
     e->run.options.chunk = e->run.options.capacity;
   g->capacity = e->run.options.capacity;
+  g->gpu_cores = hw.gpu_cores;
   g->scratch.create = stage_scratch_buffer;
   g->scratch.lowest_handle = 1;
   g->scratch.limit = o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
@@ -678,10 +687,9 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
                    c->heads == 16 && c->head_dim == 128 && c->qk_norm && !c->f16) ||
                   (c->hidden == 2048 && c->vocab == 128256 && c->layers == 16 &&
                    c->heads == 32 && c->head_dim == 64 && !c->qk_norm && c->f16);
-  qd_hardware hw;
   g->paired_step = measured && c->steps && c->kv_heads == 8 && c->tied && !c->latent &&
                    !c->experts && g->head.format.bits == 4 && g->head.format.group == 64 &&
-                   !qd_hardware_probe(&hw) && !hw.simulated && !strcmp(hw.gpu, "Apple M5 Max") &&
+                   probed && !hw.simulated && !strcmp(hw.gpu, "Apple M5 Max") &&
                    hw.os_major == 27 && hw.os_minor == 3;
   e->run.bind_s = qd_rows_now() - t;
   return qd_decoder_graph_prime(g, e->run.options.chunk,

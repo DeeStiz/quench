@@ -73,6 +73,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   } else if (!dory2_config_load(s->directory, &g->c, error, size)) {
     p->max_capacity = (uint32_t)qd_min64(g->c.max_positions, p->max_capacity);
     g->capacity = o->capacity;
+    g->gpu_cores = o->gpu_cores;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);
     status = state(g, o, p) || dory2_graph_prime(g, o->chunk, o->copy_gram && o->batch_verify, ops,

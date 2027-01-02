@@ -150,8 +150,8 @@ static void rotate(const qd_decoder_graph *f, qd_graph *g, uint32_t x, uint32_t 
 
 // Threadgroups that split one row's keys, a power of two: every other count
 // would need its own saved graphs, for each verify width, every 64 positions.
-static uint32_t split_keys(uint32_t span, uint32_t rows) {
-  uint32_t parts = mg15_decode_parts(span, rows, 0, 0), n = 1;
+static uint32_t split_keys(uint32_t span, uint32_t rows, uint32_t gpu_cores) {
+  uint32_t parts = mg15_decode_parts_for(span, rows, 0, 0, gpu_cores), n = 1;
   while (n < parts)
     n *= 2u;
   return n;
@@ -159,11 +159,15 @@ static uint32_t split_keys(uint32_t span, uint32_t rows) {
 
 // A verify block shares its key partition count. Stop before the first
 // row that would use a different reduction order when decoded alone.
-uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts) {
-  uint32_t parts = split_keys(start + 1, 1);
-  while (drafts && split_keys(start + 1 + drafts, 1) != parts)
+uint32_t qd_decoder_exl3_drafts_for(uint32_t start, uint32_t drafts, uint32_t gpu_cores) {
+  uint32_t parts = split_keys(start + 1, 1, gpu_cores);
+  while (drafts && split_keys(start + 1 + drafts, 1, gpu_cores) != parts)
     --drafts;
   return drafts;
+}
+
+uint32_t qd_decoder_exl3_drafts(uint32_t start, uint32_t drafts) {
+  return qd_decoder_exl3_drafts_for(start, drafts, 0);
 }
 
 static void append(const qd_decoder_graph *f, qd_graph *g, const qd_decoder_layer *l, uint32_t k,
@@ -285,7 +289,8 @@ static qd_latent_shape latent_shape(const qd_decoder_graph *f) {
                            .frequencies = f->frequencies, .eps = c->eps,
                            .latent = L, .plain = P, .value = V, .scale = scale,
                            .llama4_beta = c->rope.llama4_beta,
-                           .llama4_orig = c->rope.original_positions};
+                           .llama4_orig = c->rope.original_positions,
+                           .gpu_cores = f->gpu_cores};
 }
 
 static qd_expert_shape expert_shape(const qd_decoder_config *c) {
@@ -311,7 +316,7 @@ static void build_step(qd_decoder_graph *f, qd_graph *g, uint32_t start, uint32_
                        bool verify) {
   const qd_decoder_config *c = &f->c;
   uint32_t H = c->hidden, Q = c->heads * c->head_dim, KV = c->kv_heads * c->head_dim;
-  uint32_t parts = split_keys(start + rows, 1);
+  uint32_t parts = split_keys(start + rows, 1, f->gpu_cores);
   uint64_t m = rows;
   const char *mode = getenv("QUENCH_FUSE_KV");
   bool fused = mode ? !strcmp(mode, "1") : f->paired_step;
@@ -463,7 +468,7 @@ int qd_decoder_graph_build(qd_decoder_graph *f, uint32_t start, uint32_t rows,
     q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u);
     k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
     // A verify row is split as a single-row step would split it.
-    parts = split_keys(start + rows, verify ? 1u : rows);
+    parts = split_keys(start + rows, verify ? 1u : rows, f->gpu_cores);
     if (rows < CHUNK_ROWS)
       partial = take(f, m * c->heads * parts * (c->head_dim + 2u) * 4u);
   }

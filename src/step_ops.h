@@ -67,8 +67,14 @@ void qd_step_heads(qd_graph *g, const qd_step *s, uint32_t qp, uint32_t k, uint3
 // Attention of 2, 4, 6 or 8 query heads per key/value head, through rec
 // (qd_step_record_bytes), with the output gate of qp.
 uint64_t qd_step_record_bytes(uint32_t rows, uint32_t heads, uint32_t kv_heads);
+uint64_t qd_step_record_bytes_for(uint32_t rows, uint32_t heads, uint32_t kv_heads,
+                                  uint32_t gpu_cores);
 void qd_step_attention(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache, uint32_t rec,
                        uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows, uint32_t cap,
                        uint32_t heads, uint32_t kv_heads, float scale);
+void qd_step_attention_for(qd_graph *g, uint32_t q, uint32_t k_cache, uint32_t v_cache,
+                           uint32_t rec, uint32_t qp, uint32_t out, uint32_t pos0, uint32_t rows,
+                           uint32_t cap, uint32_t heads, uint32_t kv_heads, float scale,
+                           uint32_t gpu_cores);
 
 #endif

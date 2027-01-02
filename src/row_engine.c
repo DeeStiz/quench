@@ -250,7 +250,7 @@ static int propose(qd_rows *e, const qd_rows_policy *policy, const qd_rows_job *
                                                 room, block + 1)
                               : 0;
   if (drafts && policy->limit_copies) {
-    uint32_t limit = policy->limit_copies(e->pos, drafts);
+    uint32_t limit = policy->limit_copies(policy->context, e->pos, drafts);
     if (limit < drafts)
       drafts = limit;
   }

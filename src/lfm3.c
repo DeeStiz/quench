@@ -9,12 +9,14 @@
 // rolling state. See docs/lfm3.md.
 #include "adapter.h"
 #include "block_draft_run.h"
+#include "hardware.h"
 #include "lfm3_graph.h"
 #include "row_engine.h"
 #include "stage_device.h"
 #include "draft_costs.h"
 #include "weights_bind.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -306,6 +308,85 @@ static qd_cost_model lfm3_cost_model(const lfm3_engine *e, const char *model, co
   return (qd_cost_model){"lfm3", model, e->run.options.dflash_dir, library, e->max_drafts + 1u, 0};
 }
 
+#ifndef LFM3_CALIBRATE
+static int lfm3_calibrate_draft_costs(lfm3_engine *e, const char *directory, const char *metallib,
+                                      uint32_t gpu_cores) {
+  qd_cost_model model = lfm3_cost_model(e, directory, metallib);
+  if (model.cap < 2u || model.cap > QD_COST_ROWS || e->run.options.capacity < model.cap + 2u)
+    return 0;
+  if (qd_read_cached_draft_costs(model, gpu_cores, &e->costs))
+    return 0;
+  static const uint32_t sample_widths[] = {2u, 3u, 4u, 5u, 8u, 16u};
+  uint32_t widths[8], nw = 0;
+  for (size_t i = 0; i < sizeof sample_widths / sizeof *sample_widths; ++i)
+    if (sample_widths[i] <= model.cap)
+      widths[nw++] = sample_widths[i];
+  if (!nw || widths[nw - 1u] != model.cap)
+    widths[nw++] = model.cap;
+
+  qd_draft_costs costs = {.cap = model.cap};
+  uint32_t ids[LFM3_VERIFY_ROWS], proposal[BLOCK_DRAFT_ROWS];
+  float conf[BLOCK_DRAFT_ROWS];
+  for (uint32_t i = 0; i < LFM3_VERIFY_ROWS; ++i)
+    ids[i] = i < e->g.c.vocab ? i : 0u;
+  const block_draft_runner run = {&e->g.scratch, &e->run.cache, e->run.ops, LFM3_MAX_OPS,
+                                  &e->run.gpu_seconds, e->g.error, sizeof e->g.error};
+  uint32_t slots = e->max_drafts < e->draft.block - 1u ? e->max_drafts : e->draft.block - 1u;
+  // Draft step cost (ms[0]).
+  double best = INFINITY;
+  for (int r = -1; r < 3; ++r) {
+    e->run.pos = 0;
+    double t = qd_rows_now();
+    if (block_draft_propose(e->g.draft, &run, 0, ids[0], slots, proposal, conf))
+      return -1;
+    if (r >= 0)
+      best = fmin(best, (qd_rows_now() - t) * 1e3);
+  }
+  costs.ms[0] = best;
+  // Plain 1-row step cost (ms[1]).
+  best = INFINITY;
+  for (int r = -1; r < 3; ++r) {
+    e->run.pos = 0;
+    double t = qd_rows_now();
+    if (qd_rows_run(&e->run, ids, 1u, QD_ROWS_LAST))
+      return -1;
+    if (r >= 0)
+      best = fmin(best, (qd_rows_now() - t) * 1e3);
+  }
+  costs.ms[1] = best;
+  // Verify block costs at key widths, interpolating intermediate widths.
+  uint32_t prev_w = 0;
+  for (uint32_t wi = 0; wi < nw; ++wi) {
+    uint32_t w = widths[wi];
+    best = INFINITY;
+    for (int r = -1; r < 3; ++r) {
+      e->run.pos = 0;
+      double t = qd_rows_now();
+      if (qd_rows_run(&e->run, ids, w, QD_ROWS_VERIFY))
+        return -1;
+      if (r >= 0)
+        best = fmin(best, (qd_rows_now() - t) * 1e3);
+    }
+    costs.ms[w] = best;
+    if (prev_w && w > prev_w + 1u) {
+      double lo = costs.ms[prev_w], hi = costs.ms[w], span = (double)(w - prev_w);
+      for (uint32_t m = prev_w + 1u; m < w; ++m)
+        costs.ms[m] = lo + (hi - lo) * ((double)(m - prev_w) / span);
+    }
+    prev_w = w;
+  }
+  e->run.pos = 0;
+  e->run.gpu_seconds = 0.0;
+  qd_park_clear_live(&e->run.park);
+  if (qd_cost_valid(&costs)) {
+    e->costs = costs;
+    if (stage_thermal() < 2)
+      (void)qd_write_cached_draft_costs(model, gpu_cores, 0, &costs);
+  }
+  return 0;
+}
+#endif
+
 static int open_engine(lfm3_engine *e, const char *directory, const char *metallib) {
   lfm3_graph *g = &e->g;
   const qd_engine_options *o = &e->run.options;
@@ -335,11 +416,14 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
     e->run.options.capacity = limit < 32768u ? limit : 32768u;
   if (e->run.options.capacity > limit)
     return EFAIL(e, "capacity %u exceeds %u positions", e->run.options.capacity, limit);
+  qd_hardware hw = {0};
+  int probed = !qd_hardware_probe(&hw);
   if (!e->run.options.chunk || e->run.options.chunk > QD_MAX_CHUNK)
-    e->run.options.chunk = 2048;
+    e->run.options.chunk = qd_hardware_default_chunk(2048u, probed ? &hw : NULL);
   if (e->run.options.chunk > e->run.options.capacity)
     e->run.options.chunk = e->run.options.capacity;
   g->capacity = e->run.options.capacity;
+  g->gpu_cores = hw.gpu_cores;
   g->overlay = overlay;
   g->scratch.create = stage_scratch_buffer;
   g->scratch.lowest_handle = 1;
@@ -360,10 +444,17 @@ static int open_engine(lfm3_engine *e, const char *directory, const char *metall
       bind_roles(e, prefix) || (drafting && bind_draft(e)) || alloc_state(e))
     return -1;
   e->run.bind_s = qd_rows_now() - t;
-  return lfm3_graph_prime(g, e->run.options.chunk,
-                          e->run.copier.gram || g->draft ? LFM3_VERIFY_ROWS : 0, e->run.ops,
-                          LFM3_MAX_OPS) ||
-         (o->prewarm && prewarm(e));
+  if (lfm3_graph_prime(g, e->run.options.chunk,
+                       e->run.copier.gram || g->draft ? LFM3_VERIFY_ROWS : 0, e->run.ops,
+                       LFM3_MAX_OPS) ||
+      (o->prewarm && prewarm(e)))
+    return -1;
+#ifndef LFM3_CALIBRATE
+  if (drafting && !e->costs.cap && (stage_routes() || !qd_hardware_is_reference_m5_max(&hw)) &&
+      lfm3_calibrate_draft_costs(e, directory, metallib, hw.gpu_cores))
+    return -1;
+#endif
+  return 0;
 }
 
 static qd_adapter *lfm3_open(const char *directory, const char *metallib,

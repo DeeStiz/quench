@@ -8,7 +8,7 @@ DORY2_MODEL ?= $(HOME)/models/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4
 DORY2_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 
 ifeq ($(shell uname -s),Darwin)
-build/dory2_test: LDFLAGS += -framework Foundation -framework Metal
+build/dory2_test: LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 endif
 build/dory2_test: $(OBJ)/tests/dory2_test.o $(filter-out $(OBJ)/src/check.o,$(PLAN)) \
     $(CHECKPOINT) Makefile | build

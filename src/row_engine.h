@@ -59,7 +59,7 @@ typedef struct {
   uint32_t verify_rows;
   void *context;
   // Optional. Reduce the number of copies for the current position.
-  uint32_t (*limit_copies)(uint32_t start, uint32_t drafts);
+  uint32_t (*limit_copies)(void *context, uint32_t start, uint32_t drafts);
   // When copies miss, write at most 'most' proposals, returning their count
   // or -1. Such a draft uses the graph buffers, so don't encode a step early.
   int (*propose)(void *context, uint32_t anchor, uint32_t most, uint32_t *out, int sample);

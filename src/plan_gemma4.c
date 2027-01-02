@@ -200,7 +200,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
                  gemma4_table_format(&g, s->checkpoint, error, size)))
     return -1;
   size_t bytes[GEMMA4_SCRATCH], moe_bytes[GEMMA4_MOE_SCRATCH];
-  gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, checked, bytes);
+  gemma4_scratch_sizes_for(&g, (uint32_t)k, o->capacity, checked, o->gpu_cores, bytes);
   p->scratch = 0;
   if (o->dflash_dir) {
     size_t draft[G4D_BUFFERS];
@@ -212,7 +212,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i)
       blocks |= qd_checkpoint_tensor(s->checkpoint, i)->dtype >= QD_TYPE_GGML;
     if (blocks)
-      bytes[GEMMA4_PARTIAL] = gemma4_row_part_bytes(&g, o->capacity, checked + 1u);
+      bytes[GEMMA4_PARTIAL] =
+          gemma4_row_part_bytes_for(&g, o->capacity, checked + 1u, o->gpu_cores);
   }
   for (uint32_t i = 0; i < GEMMA4_SCRATCH; ++i)
     scratch(p, bytes[i]);

@@ -116,6 +116,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     g->c = c;
     g->kv_mode = o->nvfp4;
     g->capacity = cap;
+    g->gpu_cores = o->gpu_cores;
     g->split = o->expert_bytes != 0 && c.experts && !c.exl3;
     qd_plan_counter counter = {0};
     g->scratch = qd_plan_pool(&counter, 0);

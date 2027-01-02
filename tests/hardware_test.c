@@ -264,6 +264,80 @@ static void beside_other_apps(void) {
   assert(qd_hardware_gpu_limit(&h) == 6 * gib);
 }
 
+// QUENCH_GPU_CORES lowers a measured Apple GPU's core count without changing
+// its family or setting simulated, and never raises it.
+static void cores_override(void) {
+  qd_hardware h = measured("Apple M5 Max", 10);
+  h.gpu_cores = 40;
+  unsetenv("QUENCH_GPU_CORES");
+  assert(!qd_hardware_apply_override(&h) && h.gpu_cores == 40 && !h.simulated);
+  assert(qd_hardware_is_reference_m5_max(&h));
+
+  setenv("QUENCH_GPU_CORES", "10", 1);
+  assert(qd_hardware_apply_override(&h) && h.gpu_cores == 10 && !h.simulated);
+  assert(!qd_hardware_is_reference_m5_max(&h));
+
+  static const char *const ignored[] = {"40", "80", "0", "-4", "", "10x", " 10"};
+  for (size_t i = 0; i < sizeof ignored / sizeof *ignored; ++i) {
+    h = measured("Apple M5 Max", 10);
+    h.gpu_cores = 40;
+    setenv("QUENCH_GPU_CORES", ignored[i], 1);
+    assert(!qd_hardware_apply_override(&h) && h.gpu_cores == 40);
+  }
+  h = measured("Apple M5 Max", 10);
+  h.gpu_cores = 0; // core count unknown
+  setenv("QUENCH_GPU_CORES", "10", 1);
+  assert(!qd_hardware_apply_override(&h) && h.gpu_cores == 0);
+  unsetenv("QUENCH_GPU_CORES");
+}
+
+static void core_scaling(void) {
+  // Reference 40-core M5 Max and unknown (0) return base budgets verbatim.
+  assert(qd_hardware_scale_parts(64, 8, 128, 0) == 64);
+  assert(qd_hardware_scale_parts(64, 8, 128, 40) == 64);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 0) == 64);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 40) == 64);
+  assert(qd_hardware_scale_parts_pow2(128, 8, 256, 40) == 128);
+  assert(qd_hardware_scale_parts_pow2(16, 4, 32, 40) == 16);
+
+  // Base (8-10), Pro (16-20), Max (32-40), Ultra (60-80) tiers.
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 8) == 16);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 10) == 16);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 16) == 32);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 20) == 32);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 32) == 64);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 60) == 128);
+  assert(qd_hardware_scale_parts_pow2(64, 8, 128, 80) == 128);
+
+  assert(qd_hardware_scale_parts_pow2(128, 8, 256, 10) == 32);
+  assert(qd_hardware_scale_parts_pow2(128, 8, 256, 20) == 64);
+  assert(qd_hardware_scale_parts_pow2(128, 8, 256, 80) == 256);
+
+  assert(qd_hardware_scale_parts_pow2(16, 4, 32, 10) == 4);
+  assert(qd_hardware_scale_parts_pow2(16, 4, 32, 20) == 8);
+  assert(qd_hardware_scale_parts_pow2(16, 4, 32, 80) == 32);
+
+  // Low-core pre-M5 GPUs cap default prompt chunk to 512.
+  qd_hardware m4_base = measured("Apple M4", 9);
+  m4_base.gpu_cores = 10;
+  assert(qd_hardware_default_chunk(2048, &m4_base) == 512);
+  assert(qd_hardware_default_chunk(1024, &m4_base) == 512);
+  assert(qd_hardware_default_chunk(256, &m4_base) == 256);
+  // Pro/Max pre-M5, any M5+, or unknown core count keep the family default.
+  qd_hardware m4_pro = measured("Apple M4 Pro", 9);
+  m4_pro.gpu_cores = 20;
+  assert(qd_hardware_default_chunk(2048, &m4_pro) == 2048);
+  qd_hardware m5_base = measured("Apple M5", 10);
+  m5_base.gpu_cores = 10;
+  assert(qd_hardware_default_chunk(2048, &m5_base) == 2048);
+  assert(!qd_hardware_is_reference_m5_max(&m5_base));
+  qd_hardware assumed;
+  qd_hardware_assume(&assumed, 16ull << 30);
+  assumed.apple_family = 7;
+  assert(qd_hardware_default_chunk(2048, &assumed) == 2048);
+  assert(!qd_hardware_is_reference_m5_max(&assumed));
+}
+
 int main(void) {
   beside_other_apps();
   assert(QD_MIN_APPLE_FAMILY <= QD_VERIFIED_APPLE_FAMILY &&
@@ -276,6 +350,8 @@ int main(void) {
   measured_macs();
   override();
   macos_override();
+  cores_override();
+  core_scaling();
   puts("hardware verdicts: ok");
   return 0;
 }

@@ -357,8 +357,8 @@ void gemma4_draft_build(qd_graph *g, const gemma4_draft *d, const gemma4_config 
       gemma4_step_heads(g, b[G4D_Q], 0, 0, l->q_norm, 0, b[G4D_QUERY], 0, 0, heads, kv, l->full,
                         pos, 0, 1, d->eps);
       // A row at pos - 1 sees the keys up to its own, the last ones there are.
-      gemma4_step_attention(g, b[G4D_QUERY], from->kc, from->vc, parts, b[G4D_CONTEXT], heads, kv,
-                            l->full, c->window, pos - 1u, from->slots, 1);
+      gemma4_step_attention_for(g, b[G4D_QUERY], from->kc, from->vc, parts, b[G4D_CONTEXT], heads,
+                                kv, l->full, c->window, pos - 1u, from->slots, 1, d->gpu_cores);
       gemma4_step_out(g, b[G4D_CONTEXT], l->o, b[G4D_UPDATE], squares, Q, H, 1, 0);
       gemma4_step_join(g, &s, b[G4D_UPDATE], squares, l->post, 0, l->pre_ff);
       gemma4_step_geglu(g, &s, l->gate, l->up, b[G4D_ACT], d->ff);

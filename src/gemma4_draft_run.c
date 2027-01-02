@@ -162,3 +162,20 @@ int gemma4_drafter_propose(gemma4_drafter *d, const gemma4_draft_runner *run, ui
 void gemma4_drafter_observe(gemma4_drafter *d, uint32_t checked, uint32_t accepted) {
   gemma4_draft_observe(&d->pace, checked, accepted);
 }
+
+void gemma4_drafter_set_gpu_cores(gemma4_drafter *d, uint32_t gpu_cores) {
+  d->model.gpu_cores = gpu_cores;
+}
+
+void gemma4_drafter_set_costs(gemma4_drafter *d, gemma4_draft_costs costs) {
+  d->costs = costs;
+}
+
+int gemma4_drafter_time(gemma4_drafter *d, const gemma4_draft_runner *run, uint32_t tap,
+                        uint32_t row, uint32_t pos, uint32_t id, uint32_t steps) {
+  uint32_t out[MAX_STEPS];
+  float confidence[MAX_STEPS];
+  if (!steps || steps > MAX_STEPS)
+    return -1;
+  return draft(d, run, tap, row, pos, id, steps, out, confidence);
+}

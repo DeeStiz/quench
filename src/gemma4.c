@@ -6,6 +6,7 @@
 #include "verify_width.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
+#include "draft_costs.h"
 #include "gemma4_config.h"
 #include "gemma4_draft_run.h"
 #include "gemma4_moe.h"
@@ -15,12 +16,15 @@
 #include "gemma4_step.h"
 #include "gemma4_table.h"
 #include "graph_cache.h"
+#include "hardware.h"
 #include "logit_sampler.h"
 #include "layer_ops.h"
+#include "park_store.h"
 #include "stage_device.h"
 #include "turn_state.h"
 #include "vision.h"
 #include "weights_bind.h"
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +63,7 @@ typedef struct {
   gemma4_moe_scratch moe;
   gemma4_table table; // of the per-layer inputs, with buffers for a step's rows
   gemma4_input_buffers in;
-  uint32_t cap, chunk, work_rows, ends;
+  uint32_t cap, chunk, work_rows, ends, gpu_cores;
   gemma4_drafter *drafter; // the draft model, if any
   uint32_t verify;         // most tokens a step checks, copied or drafted
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
@@ -123,9 +127,9 @@ static int state(gemma *e, uint64_t limit) {
   }
   // One buffer per size in gemma4_scratch_sizes, in its order.
   size_t bytes[GEMMA4_SCRATCH];
-  gemma4_scratch_sizes(c, e->work_rows, e->cap, e->verify, bytes);
+  gemma4_scratch_sizes_for(c, e->work_rows, e->cap, e->verify, e->gpu_cores, bytes);
   if (e->drafter && !e->steps)
-    bytes[GEMMA4_PARTIAL] = gemma4_row_part_bytes(c, e->cap, e->verify + 1u);
+    bytes[GEMMA4_PARTIAL] = gemma4_row_part_bytes_for(c, e->cap, e->verify + 1u, e->gpu_cores);
   uint32_t *const handle[GEMMA4_SCRATCH] = {
       &e->ids,    &e->ends, &e->x,      &e->hidden,  &e->update,
       &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
@@ -233,7 +237,8 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
                                  .pairs = e->pairs,
                                  .token = e->token,
                                  .in = e->in,
-                                 .moe = e->cfg.enable_moe ? &e->moe : NULL};
+                                 .moe = e->cfg.enable_moe ? &e->moe : NULL,
+                                 .gpu_cores = e->gpu_cores};
   qd_graph g = {.ops = e->ops,
                 .max = MAX_OPS,
                 .error = e->error,
@@ -245,13 +250,15 @@ static int build_decode(gemma *e, uint32_t pos, uint32_t m,
 
 // The runs of keys that build_rows splits the attention of a one-row step into:
 // 0 for the kernel without runs.
-static uint32_t global_runs(uint32_t pos) {
+static uint32_t global_runs(const gemma *e, uint32_t pos) {
+  uint32_t max_parts = gemma4_row_global_parts(e->gpu_cores);
   uint32_t runs = (pos + 63u) / 64u;
-  return pos < 512u ? 0 : runs < PARTS ? runs : PARTS;
+  return pos < 512u ? 0 : runs < max_parts ? runs : max_parts;
 }
 static uint32_t local_runs(const gemma *e, uint32_t pos) {
+  uint32_t max_parts = gemma4_row_local_parts(e->gpu_cores);
   uint32_t seen = pos + 1u < e->cfg.window ? pos + 1u : e->cfg.window, runs = (seen + 63u) / 64u;
-  return pos < 128u ? 0 : runs < 16u ? runs : 16u;
+  return pos < 128u ? 0 : runs < max_parts ? runs : max_parts;
 }
 
 // How many of the rows from pos have the runs of the first one. Checked rows
@@ -259,7 +266,7 @@ static uint32_t local_runs(const gemma *e, uint32_t pos) {
 // themselves.
 static uint32_t even_rows(const gemma *e, uint32_t pos, uint32_t rows) {
   uint32_t n = 1;
-  while (n < rows && (e->steps || (global_runs(pos + n) == global_runs(pos) &&
+  while (n < rows && (e->steps || (global_runs(e, pos + n) == global_runs(e, pos) &&
                                    local_runs(e, pos + n) == local_runs(e, pos))))
     ++n;
   return n;
@@ -312,7 +319,7 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
     if (is_full && m < 16 && pos >= 512) {
       // Group all query heads sharing each global KV head in one threadgroup
       // so each K/V row is read once per partition with vectorized loads.
-      uint32_t parts = PARTS / sharing;
+      uint32_t parts = gemma4_row_global_parts(e->gpu_cores) / sharing;
       if (parts > (pos + 63u) / 64u)
         parts = (pos + 63u) / 64u;
       if (!parts)
@@ -324,9 +331,10 @@ static int build_rows(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
            HEADS, m);
     } else if (!is_full && !vision && m < 16 && pos >= 128) {
       uint32_t win = pos + 1u < c->window ? pos + 1u : c->window;
-      uint32_t parts = 32u / sharing;
-      if (parts > 16u)
-        parts = 16u;
+      uint32_t local_cap = gemma4_row_local_parts(e->gpu_cores);
+      uint32_t parts = (local_cap * 2u) / sharing;
+      if (parts > local_cap)
+        parts = local_cap;
       if (parts > (win + 63u) / 64u)
         parts = (win + 63u) / 64u;
       if (!parts)
@@ -1003,6 +1011,142 @@ static int step_kernels(const gemma *e) {
          gemma4_step_formats(&e->cfg, &e->roles);
 }
 
+#ifndef GEMMA4_DRAFT_BENCH
+static int g4_costs_path(const gemma *e, const char *dir, const char *draft_dir, const char *lib,
+                         int create, char *path, size_t size, char key[QD_COST_KEY]) {
+  char cache_dir[1024], tiles[96];
+  uint8_t ns[32];
+  if (qd_tuning_cache_dir(cache_dir, sizeof cache_dir, create) || !lib || !draft_dir ||
+      stage_live_tile_identity(lib, tiles, sizeof tiles) ||
+      qp_model_namespace_hash("gemma4-draft", e->steps ? "step" : "row", 1, dir, draft_dir, lib,
+                              e->verify + 1u, e->gpu_cores, ns))
+    return -1;
+  for (size_t i = 0; i < sizeof ns; ++i)
+    snprintf(key + 2 * i, 3, "%02x", ns[i]);
+  snprintf(key + 64, QD_COST_KEY - 64, "-%s", tiles);
+  int n = snprintf(path, size, "%s/gemma4-draft-v1-%s-c%u.json", cache_dir, key, e->gpu_cores);
+  return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+static int g4_read_cached_costs(const gemma *e, const char *dir, const char *draft_dir,
+                                const char *lib, gemma4_draft_costs *out) {
+  char path[1536], data[2048], key[QD_COST_KEY];
+  if (g4_costs_path(e, dir, draft_dir, lib, 0, path, sizeof path, key))
+    return 0;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0)
+    return 0;
+  struct stat st;
+  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+           st.st_size < (off_t)sizeof data && read(fd, data, sizeof data) == st.st_size;
+  close(fd);
+  if (!ok)
+    return 0;
+  json_t *root = json_loadb(data, (size_t)st.st_size, JSON_REJECT_DUPLICATES, NULL);
+  const char *id = NULL;
+  json_int_t ver = 0;
+  double dv = 0, rv = 0, fv = 0;
+  ok = root && !json_unpack(root, "{s:I,s:s,s:F,s:F,s:F,!}", "version", &ver, "key", &id, "draft",
+                            &dv, "row", &rv, "fixed", &fv) &&
+       ver == 1 && id && !strcmp(id, key) && isfinite(dv) && dv > 0.0 && dv < 10.0 &&
+       isfinite(rv) && rv > 0.0 && rv < 10.0 && isfinite(fv) && fv >= 0.0 && fv < 10.0;
+  json_decref(root);
+  if (ok)
+    *out = (gemma4_draft_costs){(float)dv, (float)rv, (float)fv};
+  return ok;
+}
+
+static void g4_save_cached_costs(const gemma *e, const char *dir, const char *draft_dir,
+                                 const char *lib, gemma4_draft_costs c) {
+  char path[1536], tmp[2048], key[QD_COST_KEY];
+  if (g4_costs_path(e, dir, draft_dir, lib, 1, path, sizeof path, key))
+    return;
+  int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+  if (n <= 0 || (size_t)n >= sizeof tmp)
+    return;
+  json_t *record = json_pack("{s:i,s:s,s:f,s:f,s:f}", "version", 1, "key", key, "draft",
+                             (double)c.draft, "row", (double)c.row, "fixed", (double)c.fixed);
+  if (!record)
+    return;
+  int fd = mkstemp(tmp);
+  int ok = fd >= 0 && !json_dumpfd(record, fd, JSON_COMPACT) && !fsync(fd);
+  json_decref(record);
+  if (fd < 0)
+    return;
+  if (close(fd) || !ok || rename(tmp, path))
+    unlink(tmp);
+}
+
+static int g4_calibrate_draft_costs(gemma *e, const char *dir, const char *draft_dir,
+                                    const char *lib, uint32_t draft_steps) {
+  if (!e->drafter || !draft_steps || e->cap < 16u)
+    return 0;
+  gemma4_draft_costs cached;
+  if (g4_read_cached_costs(e, dir, draft_dir, lib, &cached)) {
+    gemma4_drafter_set_costs(e->drafter, cached);
+    return 0;
+  }
+  uint32_t ids[GEMMA4_STEP_ROWS];
+  for (uint32_t i = 0; i < GEMMA4_STEP_ROWS; ++i)
+    ids[i] = i < e->cfg.vocab ? i : 0u;
+  if (forward(e, ids, 0, 1, 1, 1, NULL))
+    return -1;
+  gemma4_draft_runner run = {.cache = &e->cache, .ops = e->ops, .max_ops = MAX_OPS,
+                             .parts = e->partial, .gpu_seconds = &e->gpu_s,
+                             .error = e->error, .error_size = sizeof e->error};
+  uint32_t k = draft_steps < 4u ? draft_steps : 4u;
+  uint32_t wide = draft_steps + 1u < 5u ? draft_steps + 1u : 5u;
+  double t_plain = INFINITY, t_draft = INFINITY, t_v2 = INFINITY, t_vw = INFINITY;
+  for (int r = -1; r < 3; ++r) {
+    double t = now();
+    if (forward(e, ids, 1, 1, 1, 1, NULL))
+      return -1;
+    if (r >= 0)
+      t_plain = fmin(t_plain, now() - t);
+  }
+  for (int r = -1; r < 3; ++r) {
+    double t = now();
+    if (gemma4_drafter_time(e->drafter, &run, e->x, 0, 1, ids[0], k))
+      return -1;
+    if (r >= 0)
+      t_draft = fmin(t_draft, now() - t);
+  }
+  for (int r = -1; r < 3; ++r) {
+    double t = now();
+    if (forward(e, ids, 1, 2, 1, 2, NULL))
+      return -1;
+    if (r >= 0)
+      t_v2 = fmin(t_v2, now() - t);
+  }
+  if (wide >= 3u) {
+    for (int r = -1; r < 3; ++r) {
+      double t = now();
+      if (forward(e, ids, 1, wide, 1, wide, NULL))
+        return -1;
+      if (r >= 0)
+        t_vw = fmin(t_vw, now() - t);
+    }
+  }
+  e->valid = e->written = e->saved_count = 0;
+  e->gpu_s = 0.0;
+  gemma4_drafter_begin(e->drafter);
+  if (t_plain > 0.0 && isfinite(t_plain) && isfinite(t_draft) && isfinite(t_v2)) {
+    double dr = (t_draft / (double)k) / t_plain;
+    double rw = wide >= 3u && isfinite(t_vw)
+                    ? fmax(0.005, (t_vw - t_v2) / ((double)(wide - 2u) * t_plain))
+                    : fmax(0.005, (t_v2 - t_plain) / t_plain);
+    double fx = fmax(0.0, t_v2 / t_plain - 1.0 - rw);
+    if (dr > 0.0 && dr < 10.0 && rw > 0.0 && rw < 10.0 && fx < 10.0) {
+      gemma4_draft_costs c = {(float)dr, (float)rw, (float)fx};
+      gemma4_drafter_set_costs(e->drafter, c);
+      if (stage_thermal() < 2)
+        g4_save_cached_costs(e, dir, draft_dir, lib, c);
+    }
+  }
+  return 0;
+}
+#endif
+
 static qd_adapter *open_model(const char *dir, const char *lib,
                               const qd_engine_options *o, char *error,
                               size_t size) {
@@ -1012,6 +1156,10 @@ static qd_adapter *open_model(const char *dir, const char *lib,
       snprintf(error, size, "out of memory");
     return NULL;
   }
+  qd_hardware hw = {0};
+  int probed = !qd_hardware_probe(&hw);
+  (void)probed;
+  e->gpu_cores = hw.gpu_cores;
   e->cap = o->capacity ? o->capacity : 65536;
   e->chunk = o->chunk ? o->chunk : 512;
   if (e->cap > QD_ENGINE_MAX_CAPACITY || e->chunk > QD_MAX_CHUNK || o->depth ||
@@ -1090,6 +1238,8 @@ static qd_adapter *open_model(const char *dir, const char *lib,
        gemma4_table_open(&e->table, &e->cfg, e->ck, e->error, sizeof e->error)) ||
       state(e, o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT))
     goto bad;
+  if (e->drafter)
+    gemma4_drafter_set_gpu_cores(e->drafter, e->gpu_cores);
   if (o->park_count && o->park_bytes)
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
   if (disk) {
@@ -1110,6 +1260,11 @@ static qd_adapter *open_model(const char *dir, const char *lib,
       goto bad;
     e->prewarm_s = now() - t;
   }
+#ifndef GEMMA4_DRAFT_BENCH
+  if (e->drafter && (stage_routes() || (probed && !qd_hardware_is_reference_m5_max(&hw))) &&
+      g4_calibrate_draft_costs(e, dir, o->dflash_dir, lib, draft_steps))
+    goto bad;
+#endif
   return (qd_adapter *)e;
 bad:
   if (size)

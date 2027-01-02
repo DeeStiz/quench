@@ -9,6 +9,7 @@
 // tests/gemma4_draft_reference.py needs to repeat the draft steps on the CPU.
 // Then every prompt is decoded plainly, with copies, and with the draft model as
 // well, in a changing order, greedy and sampled. All replies must have the same IDs.
+#define GEMMA4_DRAFT_BENCH
 #include "../src/gemma4.c"
 #define fail draft_fail
 #include "../src/gemma4_draft_run.c"

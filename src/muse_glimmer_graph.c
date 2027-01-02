@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 forward graph builder. See muse_glimmer_graph.h.
 #include "muse_glimmer_graph.h"
+#include "hardware.h"
 #include "int8_prefill.h"
 #include "muse_glimmer_draft.h"
 
@@ -177,15 +178,18 @@ static inline uint32_t f32_bits(float v) {
 
 static uint32_t up_div(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
-uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,
-                           uint32_t window) {
+uint32_t mg15_decode_parts_for(uint32_t span, uint32_t rows, int is_sliding,
+                               uint32_t window, uint32_t gpu_cores) {
   if (!rows)
     return 1u;
   uint32_t visible = is_sliding && span > window ? window : span;
   if (visible < 128u)
     return 1u;
-  uint32_t cap = is_sliding ? 16u : 64u;
-  uint32_t budget = (is_sliding ? 32u : 64u) / rows;
+  uint32_t cap = qd_hardware_scale_parts_pow2(is_sliding ? 16u : 64u, is_sliding ? 4u : 8u,
+                                              is_sliding ? 32u : 128u, gpu_cores);
+  uint32_t max_budget = qd_hardware_scale_parts_pow2(is_sliding ? 32u : 64u, 8u,
+                                                     is_sliding ? 64u : 128u, gpu_cores);
+  uint32_t budget = max_budget / rows;
   if (!budget)
     budget = 1u;
   if (budget > cap)
@@ -194,6 +198,11 @@ uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,
   if (by_len < budget)
     budget = by_len;
   return budget ? budget : 1u;
+}
+
+uint32_t mg15_decode_parts(uint32_t span, uint32_t rows, int is_sliding,
+                           uint32_t window) {
+  return mg15_decode_parts_for(span, rows, is_sliding, window, 0);
 }
 
 typedef struct {
@@ -604,8 +613,10 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   uint32_t parallel = b.verify ? 1u : rows;
   uint32_t partial = 0;
   if (small) {
-    uint32_t max_parts = mg15_decode_parts(pos0 + rows, parallel, 0, c->sliding_window);
-    uint32_t loc_parts = mg15_decode_parts(pos0 + rows, parallel, 1, c->sliding_window);
+    uint32_t max_parts =
+        mg15_decode_parts_for(pos0 + rows, parallel, 0, c->sliding_window, g->gpu_cores);
+    uint32_t loc_parts =
+        mg15_decode_parts_for(pos0 + rows, parallel, 1, c->sliding_window, g->gpu_cores);
     if (loc_parts > max_parts)
       max_parts = loc_parts;
     partial = alloc_buf(g, (uint64_t)rows * heads * max_parts * (D + 2u) * 4u);
@@ -678,7 +689,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
 
     if (small) {
       uint32_t parts =
-          mg15_decode_parts(pos0 + rows, parallel, sliding, c->sliding_window);
+          mg15_decode_parts_for(pos0 + rows, parallel, sliding, c->sliding_window, g->gpu_cores);
       // A group of query heads can share reads only within one KV head.
       uint32_t group = heads / kvh;
       uint32_t pack = 1u;

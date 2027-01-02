@@ -181,6 +181,7 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   } else {
     nh_graph *g = &w->g;
     g->capacity = o->capacity;
+    g->gpu_cores = o->gpu_cores;
     g->kv_cache_q4 = o->nvfp4;
     g->split = o->expert_bytes && o->expert_bytes != QD_EXPERTS_ALL && g->c.n_moe != 0;
     shape_from_checkpoint(g, s->checkpoint);

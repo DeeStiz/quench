@@ -35,6 +35,7 @@ enum { QD_PLAN_MEMO = 256 };
 // Options after the family's server defaults are applied.
 typedef struct {
   uint32_t capacity, chunk, depth, vocab_limit, copy_gram;
+  uint32_t gpu_cores; // 0 when unknown (keeps reference 40-core split-K budgets)
   int nvfp4, batch_verify, dspark;
   const char *verifier; // resolved Qwen4 route, shared with the engine
   int int8_prefill; // prompt batches multiply 8-bit inputs (src/int8_prefill.h)

@@ -507,10 +507,11 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "bits per weight must be 0 (as stored) to 16");
   *s = (qd_plan_settings){
       .capacity = o->capacity ? o->capacity : pol->default_capacity,
-      .chunk = o->chunk ? o->chunk : pol->default_chunk,
+      .chunk = o->chunk ? o->chunk : qd_hardware_default_chunk(pol->default_chunk, o->hardware),
       .depth = (uint32_t)depth,
       .vocab_limit = depth && (caps & QD_CAP_MTP) ? pol->default_mtp_vocab_limit : 0,
       .copy_gram = c->arch == QD_ARCH_MISTRAL5 && depth ? 0 : pol->default_copy_gram,
+      .gpu_cores = o->hardware ? o->hardware->gpu_cores : 0,
       // Omitted --kv-cache: the server's default (QUENCH_KV_CACHE=nvfp4 for
       // tuned families, else BF16).
       .nvfp4 = o->kv_nvfp4 >= 0

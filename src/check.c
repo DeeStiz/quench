@@ -165,6 +165,8 @@ static void describe_hardware(const qd_hardware *hw) {
          (double)hw->memory / GiB, hw->unified ? "unified" : "");
   if (hw->apple_family)
     printf(", Apple GPU family %u", hw->apple_family);
+  if (hw->gpu_cores)
+    printf(", %u GPU cores", hw->gpu_cores);
   printf(", GPU working set %.1f GiB%s\n", (double)qd_hardware_gpu_limit(hw) / GiB,
          hw->measured && hw->working_set ? "" : " (estimated)");
 }
@@ -338,7 +340,7 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
-      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
+      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", qd_kv_name(p->kv_nvfp4),
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
@@ -357,8 +359,9 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       "prompt", (json_int_t)o->prompt, "tokens",
       (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0), "hardware", "memory",
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
-      (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
-      hw->measured, "simulated", hw->simulated, "gpu", hw->gpu);
+      (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "gpu_cores",
+      (json_int_t)hw->gpu_cores, "measured", hw->measured, "simulated", hw->simulated, "gpu",
+      hw->gpu);
   if (out && p->experts) {
     json_object_set_new(out, "experts", json_integer((json_int_t)p->experts));
     json_object_set_new(out, "expert_total", json_integer((json_int_t)p->expert_all));
@@ -584,6 +587,7 @@ int quench_check_main(int argc, char **argv) {
     hw.metal4 = QD_HW_UNKNOWN;
     hw.os_major = hw.os_minor = 0;
     hw.max_threads = hw.threadgroup_memory = 0;
+    hw.gpu_cores = 0;
   }
   o.hardware = &hw;
   if (o.tokens && !o.prompt)

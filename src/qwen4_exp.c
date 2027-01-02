@@ -4,6 +4,7 @@
 // Built on row_engine, conversation_park, layer_ops, step_ops, expert_layer,
 // moe_experts, and qwen4_ple without altering Qwen4-35B's benchmarked engine.
 #include "qwen4_exp_graph.h"
+#include "hardware.h"
 
 #include "adapter.h"
 #include "affine_format.h"
@@ -608,7 +609,10 @@ static qd_adapter *q4x_open(const char *directory, const char *metallib,
     e->run.options.chunk = 512;
   if (e->run.options.chunk > e->run.options.capacity)
     e->run.options.chunk = e->run.options.capacity;
+  qd_hardware hw = {0};
+  (void)qd_hardware_probe(&hw);
   e->g.capacity = e->run.options.capacity;
+  e->g.gpu_cores = hw.gpu_cores;
   e->g.kv_cache_q4 = options->kv_cache_q4;
   e->g.scratch.create = stage_scratch_buffer;
   e->g.scratch.lowest_handle = 1;

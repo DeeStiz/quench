@@ -103,8 +103,8 @@ static void head_norm(qd_graph *g, const lfm3_config *c, int sliding, uint32_t x
 
 // Threadgroups that split one row's keys, a power of two: every other count
 // would need its own saved graphs, for each verify width, every 64 positions.
-static uint32_t split_keys(const lfm3_config *c, uint32_t span, uint32_t rows, int sliding) {
-  uint32_t parts = mg15_decode_parts(span, rows, sliding, c->window), n = 1;
+static uint32_t split_keys(const lfm3_graph *f, uint32_t span, uint32_t rows, int sliding) {
+  uint32_t parts = mg15_decode_parts_for(span, rows, sliding, f->c.window, f->gpu_cores), n = 1;
   while (n < parts)
     n *= 2u;
   return n;
@@ -123,7 +123,7 @@ static void attention(lfm3_graph *f, qd_graph *g, const lfm3_state *s, int slidi
     return;
   }
   // A verify row is split as a single-row step would split it.
-  uint32_t parts = split_keys(c, pos + rows, verify ? 1u : rows, sliding);
+  uint32_t parts = split_keys(f, pos + rows, verify ? 1u : rows, sliding);
   uint32_t pack = rows >= 5u && group % 4u == 0 ? 4u : !sliding && group % 2u == 0 ? 2u : 1u;
   uint32_t simds = group / pack % 2u ? 1u : 2u;
   uint32_t gx = heads / (pack * simds), width = simds * 32u;
@@ -166,8 +166,8 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
   uint32_t ff = take(f, m * F * 2u), fu = take(f, m * F * 2u), partial = 0;
   if (rows < 16u) {
     uint32_t split = verify ? 1u : rows;
-    uint32_t parts = split_keys(c, start + rows, split, 0);
-    uint32_t local = split_keys(c, start + rows, split, 1);
+    uint32_t parts = split_keys(f, start + rows, split, 0);
+    uint32_t local = split_keys(f, start + rows, split, 1);
     partial = take(f, m * c->heads * (parts > local ? parts : local) * (D + 2u) * 4u);
   }
   uint32_t taps = f->draft ? block_draft_taps(f->draft, &g, &f->scratch, rows) : 0;

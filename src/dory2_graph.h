@@ -36,6 +36,7 @@ typedef struct {
   dory2_config c;
   dory2_weights w;
   uint32_t capacity;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   uint32_t visits;
   dory2_visit visit[DORY2_MAX_VISITS];
   uint32_t io_ids, dummy, logits, pairs, token;

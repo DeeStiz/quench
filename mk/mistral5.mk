@@ -9,7 +9,7 @@ MISTRAL5_MODEL ?= $(HOME)/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL
 MISTRAL5_READER := $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT)
 MISTRAL5_TESTS := build/mistral5_config_test build/nemochonk_mlx_test
 ifeq ($(shell uname -s),Darwin)
-$(MISTRAL5_TESTS): LDFLAGS += -framework Foundation -framework Metal
+$(MISTRAL5_TESTS): LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 else
 $(MISTRAL5_TESTS): LDFLAGS += -pthread
 endif

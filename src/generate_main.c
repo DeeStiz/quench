@@ -21,6 +21,7 @@
 #include "docs_url.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "hardware.h"
 #include "q4_kv_store.h"
 #include "int8_prefill.h"
 #include "model_dirs.h"
@@ -330,6 +331,11 @@ int main(int argc, char **argv) {
   }
   qd_qwen4_options policy = {0};
   qd_apply_optimization(arch, tune, model, metallib, &o, &policy);
+  if (!tune.chunk_set) {
+    qd_hardware hw;
+    if (!qd_hardware_probe(&hw))
+      o.chunk = qd_hardware_default_chunk(o.chunk, &hw);
+  }
   if (backing)
     policy.kv_backing = &kv;
   if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)

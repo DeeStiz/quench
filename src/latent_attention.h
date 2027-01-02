@@ -44,6 +44,7 @@ typedef struct {
   float scale;          // softmax scale (includes YaRN mscale_all_dim^2 when set)
   float llama4_beta;    // 0: off; >0: 1 + beta * log(1 + floor(pos / llama4_orig))
   uint32_t llama4_orig;
+  uint32_t gpu_cores;   // 0: reference 40-core M5 Max split-K budget
 } qd_latent_shape;
 
 // Packed matrices with BF16 scales and biases, or BF16 (bits == 0) for embed/unembed.

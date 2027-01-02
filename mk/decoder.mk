@@ -27,7 +27,7 @@ decoder-config-test: build/decoder_config_test
 	build/decoder_config_test
 
 ifeq ($(shell uname -s),Darwin)
-build/decoder_graph_test: LDFLAGS += -framework Foundation -framework Metal
+build/decoder_graph_test: LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 endif
 build/decoder_graph_test: $(OBJ)/tests/decoder_graph_test.o $(OBJ)/src/affine_quantize.o \
     $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT) Makefile | build

@@ -82,6 +82,7 @@ typedef struct {
 typedef struct {
   q4x_config c;
   uint32_t capacity;
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   int kv_cache_q4;
   int norm_offset; // 1 for oQ/HF/GGUF (1 + w), 0 for folded mlx-lm norms
   int split;       // SSD-paged experts: split ops after routing/planning

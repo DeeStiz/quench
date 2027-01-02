@@ -449,10 +449,10 @@ static uint32_t emit_attention_layer(q4x_graph *g, qd_graph *lg, const q4x_layer
     qd_op_attention_q4(lg, q, L->k_cache, L->v_cache, att, start, rows, g->capacity, c->heads,
                        c->kv_heads, scale);
   } else if (rows <= QD_STEP_ROWS && D == 256u && c->heads / c->kv_heads == 12u) {
-    uint32_t rec = alloc_s(g, qd_step_record_bytes(rows, c->heads, c->kv_heads));
+    uint32_t rec = alloc_s(g, qd_step_record_bytes_for(rows, c->heads, c->kv_heads, g->gpu_cores));
     uint32_t gated = alloc_s(g, (uint64_t)rows * Qw * 2u);
-    qd_step_attention(lg, q, L->k_cache, L->v_cache, rec, qg, gated, start, rows, g->capacity,
-                      c->heads, c->kv_heads, scale);
+    qd_step_attention_for(lg, q, L->k_cache, L->v_cache, rec, qg, gated, start, rows, g->capacity,
+                          c->heads, c->kv_heads, scale, g->gpu_cores);
     return linear(g, lg, gated, L->o, Qw, H, rows, 0, 0);
   } else if (qd_op_attention_prefill(lg, q, L->k_cache, L->v_cache, att, start, rows, g->capacity,
                                      c->heads, c->kv_heads, D, scale)) {

@@ -56,6 +56,7 @@ struct q35_forward {
   q35_config c;
   q35_loop loop;
   uint32_t capacity; // positions the attention caches hold
+  uint32_t gpu_cores; // 0: reference 40-core M5 Max split-K budget
   uint32_t norm_flags;
   // Prefill chunks of QD_STAGED_ROWS rows or more take the matrix-unit
   // kernels where the shapes fit. Off: every row keeps the row kernels' bits.
