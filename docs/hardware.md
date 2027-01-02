@@ -62,7 +62,7 @@ Two more checks happen where the value is first known, when a compute pipeline i
 
 Both print the kernel and the two numbers. Buffer sizes are checked against `maxBufferLength` when each buffer is made. The standalone probe [`src/router_gate.m`](../src/router_gate.m) checks `MTLGPUFamilyMetal4` itself.
 
-**What you see.** On a refused GPU `stage_open` prints `quench: <summary>` and fails, so the generator and server stop before loading a model, and `quench check` exits 1 with the same sentence. On an unverified GPU the engine prints the summary once to standard error. All devices must also pass [kernel qualification](#check-metal-kernels) before inference. `build/quench hardware` adds the verdict as a `support` object, and `quench check --json` reports `gpu` (`supported`, `unverified`, `unsupported` or `unchecked`), `gpu_generation` and `gpu_summary`.
+**What you see.** On a refused GPU `stage_open` prints `quench: <summary>` and fails, so the generator and server stop before loading a model, and `quench check` exits 1 with the same sentence. On an unverified GPU the engine prints the summary once to standard error. All devices must also pass [kernel qualification](#check-metal-kernels) before inference. `build/quench hardware` adds the verdict as a `support` object, and `quench check --json` reports `gpu` (`supported`, `unverified`, `unsupported` or `unchecked`), `gpu_generation`, `gpu_summary` and `gpu_cores`.
 
 **Chip generation.** On a measured device it comes from the device name ("Apple M4 Pro" gives M4), since family 9 covers both M3 and M4. Otherwise it comes from the family, and a family above 11 is "future".
 
@@ -81,7 +81,13 @@ QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
 QUENCH_MACOS=26.2 build/quench hardware       # 8-bit prompts are off by default
 ```
 
-Each only lowers its value. One at or above the device's own, or anything that is not a number, is ignored, so neither can carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. On December 22, 2026, 16 installed models from every chat family ran this way as family 9. Fifteen copied the text they were asked to copy, and NemoChonk went wrong at the same two tokens as on family 10. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
+`QUENCH_GPU_CORES=N` lowers the GPU core count read from IOKit, for the split-K and calibration paths that scale with it:
+
+```sh
+QUENCH_GPU_FAMILY=9 QUENCH_GPU_CORES=10 build/quench check MODEL  # plans a 10-core pre-M5 Mac, chunk 512
+```
+
+Each only lowers its value. One at or above the device's own, or anything that is not a number, is ignored, so none can carry a GPU past a refusal. They change which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. On December 22, 2026, 16 installed models from every chat family ran this way as family 9. Fifteen copied the text they were asked to copy, and NemoChonk went wrong at the same two tokens as on family 10. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
 
 ## What depends on the chip
 
@@ -90,12 +96,18 @@ The engine runs the same shader library on every accepted GPU. Three defaults we
 | Default | Family 10 and up | Families 7–9 |
 | --- | --- | --- |
 | Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
-| [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
+| [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels, unless a cached synthetic race on that Mac picks the matrix ones |
 | [Qwen4 checks of 7 or 8 drafted tokens](qwen4.md#checking-seven-or-eight-tokens) | Matrix-unit kernels | Row kernels |
 
 [8-bit prompt inputs](int8-prefill.md) are an option for Qwen4 and Muse Glimmer. `--prefill auto` uses them on family 10 and up with macOS 27 or later (`int8_prefill` in `qd_gpu_support`), and an explicit `int8` also on macOS 26. Families 7–9 lack the integer matrix units and always keep BF16.
 
 All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md), `QUENCH_QWEN35_PREFILL` and `QUENCH_QWEN4_VERIFY`). The planner follows the same rule, so `quench check` and the server agree on the default capacity. The suggested context goes past the family default for Qwen4 (262,144 positions), Inkling-2 and Nemotron-H (131,072 each) only from family 10 up, and only as far as it fits.
+
+**GPU core count.** The probe reads it from IOKit (`gpu-core-count` on `AGXAccelerator`; 40 on the reference M5 Max). Several budgets were timed on that 40-core Mac and scale with it:
+
+- Split-K attention partitions in Muse Glimmer, the shared decoder, LFM3, Dory2.0, Qwen3.5 step attention, Nemotron-H and Qwen4-Exp round to the nearest power of two for the Mac's core count, with a floor so small GPUs keep some parallelism and a ceiling so large ones stay bounded. Unknown (0) and 40 cores keep the measured values verbatim.
+- On a pre-M5 GPU (family below 10) with 12 cores or fewer, the default prompt chunk is capped at 512 tokens. An explicit `--chunk` keeps its value. Larger chunks on those chips take long enough to risk a macOS GPU watchdog reset.
+- Draft-cost timing (Qwen3.5 DFlash2, LFM3 DFlash2, Gemma 4 assistant) runs on the first start of a Mac that is not the 40-core M5 Max and is cached in `~/.quench/tuning/draft-costs-v1-*` under the GPU core count. Muse Glimmer's timed block costs and the Qwen3.5 prefill race also key their cache files by core count. `QUENCH_NO_PIPELINE_CACHE` turns these caches off.
 
 [Kernel calibration](tuning.md) runs on every accepted GPU. It times 16 Qwen4 kernels, none with tensor operations, and picks one only when its output is byte for byte the built-in kernel's on that GPU and it is over 3% faster there. So the choice comes from the Mac itself, not from the chip's name.
 
@@ -109,7 +121,7 @@ target nor a simulated family number provides coverage of another GPU.
 - **Tensor operations.** 26 of the 47 stage shaders (`STAGE_AIR`), plus standalone `router.metal`, reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
-- **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
+- **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max. Split-K partition counts, the 512-token chunk cap for low-core pre-M5 chips and per-Mac draft-cost timing scale from its 40 cores by formula; they have not been timed on real M1–M4 hardware, and the 512 cap itself has not run there.
 - **Long GPU work.** macOS stops GPU work that keeps the display waiting. An MLX user met this on an M2 Pro while training a model, with the display on ([report](https://github.com/ml-explore/mlx/issues/3267)). Quench reads a prompt in steps of up to 2,048 tokens, which take longest on a small GPU. On December 22, 2026 the M5 Max ran a step of 14.6 seconds to its end with the display on (macOS 27.3), but an M1 may need longer than that, and no other Mac or macOS version was tried. `--chunk 256` shortens each step.
 - **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
 
@@ -215,7 +227,7 @@ Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that
 
 ## Tests
 
-`make hardware-test` checks the verdict on CPU, on Linux too: each family from 1 to 64, each refusal and its reason, the generation names, the tuned flag and `QUENCH_GPU_FAMILY`. `make model-plan-test` checks what `quench check` reports and exits with for families 6 to 31, the default capacity for families 9, 10 and 11, and the override on this machine.
+`make hardware-test` checks the verdict on CPU, on Linux too: each family from 1 to 64, each refusal and its reason, the generation names, the tuned flag, `QUENCH_GPU_FAMILY`, `QUENCH_GPU_CORES`, the core-count scaling tiers and the low-core chunk cap. `make model-plan-test` checks what `quench check` reports and exits with for families 6 to 31, the default capacity for families 9, 10 and 11, and the override on this machine.
 
 ## Sources
 

@@ -8,7 +8,7 @@ LFM3_MODEL ?= $(HOME)/models/LFM3-VL-2B-MLX-4bit
 LFM3_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 
 ifeq ($(shell uname -s),Darwin)
-build/lfm3_config_test: LDFLAGS += -framework Foundation -framework Metal
+build/lfm3_config_test: LDFLAGS += -framework Foundation -framework Metal -framework IOKit
 endif
 build/lfm3_config_test: $(OBJ)/tests/lfm3_config_test.o $(OBJ)/src/affine_quantize.o \
     $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT) Makefile | build

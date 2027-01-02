@@ -2,6 +2,59 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## GPU core scaling and per-Mac calibration
+
+January 2, 2027 on the 48 GiB M5 Max with macOS 27.3 (`dbfa31ea`). The engine
+read the GPU core count from IOKit (`gpu-core-count` on `AGXAccelerator`, 40
+here) and used it where budgets had been timed on this Mac only:
+
+- **Split-K attention partitions** in Muse Glimmer, the shared decoder, LFM3,
+  Dory2.0, Qwen3.5 step attention, Nemotron-H and Qwen4-Exp scale from the
+  40-core values to the nearest power of two, with floors and ceilings. Unknown
+  and 40 cores keep the old values exactly.
+- **Prompt chunk cap.** On a pre-M5 GPU (family below 10) with 12 cores or
+  fewer, the default prompt chunk is 512 instead of 2,048. An explicit
+  `--chunk` keeps its value.
+- **Draft-cost timing** for Qwen3.5 DFlash2, LFM3 DFlash2 and Gemma 4
+  assistant now runs on the first start of a Mac that is not the 40-core M5 Max
+  and caches in `~/.quench/tuning/draft-costs-v1-*` under the core count. The
+  Muse Glimmer block-time cache and the Qwen3.5 prefill-race cache also include
+  the core count. `QUENCH_NO_PIPELINE_CACHE` turns them off.
+- **Qwen3.5 prefill below family 10.** Instead of always using the row kernels,
+  the first start on such a Mac races `q35_affine_rows_q4` against
+  `affine_staged_rows_q4` on synthetic 512×2048×2048 Q4 g64 inputs and caches
+  the winner. It refuses to save a result at thermal state 2 or above.
+
+**Checks.** `make portable-test`, `make mac-cpu-test`, `hardware-test`,
+`muse-glimmer-config-test`, `gemma4-step-graph-test`, `decoder-graph-test`,
+`tile-policy-test`, `gemma4-draft-test`, `dory2-test`, `lfm3-config-test` and
+`mistral5-config-test` passed. Adding IOKit to `hardware_apple.o` needed
+`-framework IOKit` on four test link rules that had lacked it
+(`decoder_graph_test`, `lfm3_config_test`, `dory2_test` and the Mistral 5
+tests).
+
+In two exclusive GPU windows on the M5 Max (the second for prompts long enough
+to change the partition count):
+
+- `QUENCH_GPU_FAMILY=9 QUENCH_GPU_CORES=10 build/quench check` reported
+  `gpu_cores` 10, family 9 and chunk 512; with `--chunk 2048` it reported 2048.
+  The unmodified probe reported 40 cores and chunk 2048.
+- With 16-token and 2,048-token synthetic prompts and 8 generated tokens, 40
+  cores and simulated 10 cores gave the same output IDs on all six families
+  tried: Qwen3 0.6B, Llama 3.2 1B, LFM3-VL-2B with DFlash2, Dory2.0 4B,
+  Qwen3.8 27B with DFlash2 and Muse Glimmer 1.5 INT4 with its assistant.
+  First-token times were within noise (for example Qwen3.8 27B: 1.969 s both).
+- With `QUENCH_GPU_CORES=10`, the first start wrote
+  `draft-costs-v1-lfm3-*-c10.json`, `draft-costs-v1-qwen35-*-c10.json`,
+  `glimmer-v1-*-c10` and `q35-prefill-v1-*-c10`. With family 9 and 10 cores the
+  Qwen3.5 race chose `matrix` and the second start read that cache without
+  changing output IDs.
+
+Not covered: real M1–M4 or M6 hardware, Gemma 4 draft calibration (no Gemma 4
+assistant is installed here), and speed on any other chip. The scaling rules
+and the 512-token cap are formulas from the M5 Max measurements, not timings on
+those Macs.
+
 ## Glimmer conversations on disk
 
 January 1, 2027 on the 48 GiB M5 Max with macOS 27.3. Glimmer can go back only
