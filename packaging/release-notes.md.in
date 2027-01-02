@@ -2,7 +2,7 @@
 
 ## Install
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). An M1 Max with macOS 27 [gives the right output](docs/hardware.md), last tested on 0.4.2. No M1 has run @VERSION@ yet.
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M2 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). An M1 Max with macOS 27 [gives the right output](docs/hardware.md), last tested on 0.5.0. No M1 has run @VERSION@ yet.
 
 With Homebrew:
 
