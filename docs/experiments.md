@@ -58,11 +58,15 @@ In three short exclusive GPU windows on the M5 Max:
   Nemotron-3.5-Lightning-30B-A3B 4-bit gave the same output IDs on the
   baseline `cafeeaac` build and this change for a 128-token synthetic prompt
   and 16 tokens.
+- Gemma 4 E2B (`gemma-4-E2B-it-4bit`) with `--dflash gemma-4-E2B-it-assistant`
+  under `QUENCH_GPU_CORES=10` wrote `gemma4-draft-v1-*-c10.json` on its first
+  start, read that cache on the second, and gave the same 16 output IDs as the
+  40-core run.
 
 Not covered: score comparisons or speed on real text for the new 8-bit prompt
-families; Gemma 4 assistant calibration; timings for `stages-linear.metallib`
-on hardware where native kernels fail; and the Metal 4.1 FP8 path on an M6
-(only compiled and run on the M5 Max).
+families; timings for `stages-linear.metallib` on hardware where native kernels
+fail; and the Metal 4.1 FP8 path on an M6 (only compiled and run on the M5
+Max).
 
 ## GPU core scaling and per-Mac calibration
 
@@ -112,10 +116,10 @@ to change the partition count):
   Qwen3.5 race chose `matrix` and the second start read that cache without
   changing output IDs.
 
-Not covered: real M1–M4 or M6 hardware, Gemma 4 draft calibration (no Gemma 4
-assistant is installed here), and speed on any other chip. The scaling rules
-and the 512-token cap are formulas from the M5 Max measurements, not timings on
-those Macs.
+Not covered: real M1–M4 or M6 hardware and speed on any other chip. The scaling
+rules and the 512-token cap are formulas from the M5 Max measurements, not
+timings on those Macs. Gemma 4 assistant calibration is recorded in the
+layout-independent tiles entry above.
 
 ## Glimmer conversations on disk
 
