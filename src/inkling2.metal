@@ -1655,11 +1655,7 @@ kernel void ink_moe_nvfp4_glu_grouped(device const B *x,
 #ifdef QD_MMA_TILES
   uint2 at = ink_block_coord(lane);
 #else
-#ifdef QD_MMA_TILES
-  uint2 at = ink_block_coord(lane);
-#else
   uint2 at = ink_frag_coord(lane);
-#endif
 #endif
 
   // Thread mapping for cooperative 32x32 weight tile load:
@@ -1810,11 +1806,7 @@ kernel void ink_moe_nvfp4_down_grouped(device const B *mid,
 #ifdef QD_MMA_TILES
   uint2 at = ink_block_coord(lane);
 #else
-#ifdef QD_MMA_TILES
-  uint2 at = ink_block_coord(lane);
-#else
   uint2 at = ink_frag_coord(lane);
-#endif
 #endif
 
   uint ch = tid >> 2;
@@ -2010,6 +2002,9 @@ kernel void ink_moe_mxfp8_glu_grouped(device const B *x,
       }
     }
   }
+#else
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
 #else
   uint2 at = ink_frag_coord(lane);
 #endif
@@ -2220,6 +2215,9 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
       }
     }
   }
+#else
+#ifdef QD_MMA_TILES
+  uint2 at = ink_block_coord(lane);
 #else
   uint2 at = ink_frag_coord(lane);
 #endif

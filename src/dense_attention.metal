@@ -110,7 +110,10 @@ inline void dense_attention_linear(device const B *query, device const B *keys,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Exact row-wise online softmax over the 32 keys (lane == key offset).
+    // Both sides read s_sh[group][0] (partial scores) here, so hold the
+    // weights in registers until a barrier has passed before overwriting it.
     uint key = first + lane;
+    float wv[16];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < 16u; ++r) {
       uint row = row0 + r;
@@ -124,8 +127,13 @@ inline void dense_attention_linear(device const B *query, device const B *keys,
       denom[r] = denom[r] * prev + simd_sum(w);
       largest[r] = pk;
       rescale[r] = prev;
-      if (side == 0u)
-        s_sh[group][0][r * 32u + lane] = w;
+      wv[r] = w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (side == 0u) {
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 16u; ++r)
+        s_sh[group][0][r * 32u + lane] = wv[r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -1255,8 +1255,6 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     fail(e, "Gemma 4 disk prefix reuse requires a directory, a disk budget and host parking");
     goto bad;
   }
-  qd_hardware hw = {0};
-  qd_hardware_probe(&hw);
   e->int8_prefill = qd_int8_prefill((qd_prefill)o->prefill, &hw, NULL, 0);
   uint8_t disk_key[32] = {0};
   if (disk &&

@@ -2,6 +2,68 @@
 
 Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. Open work is under [Next](current-status.md#next), with evidence for each speed idea in [speedup candidates](speedup-candidates.md). Older reports are in the [archive](archive/README.md). The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
+## Layout-independent linear tiles, decode fusions and 8-bit prompts for more families
+
+January 2, 2027 on the 48 GiB M5 Max with macOS 27.3 (`f8fe8cbd` after
+rebasing onto `cafeeaac`).
+
+- **`stages-linear.metallib`.** The `PORTABLE_TILES` shaders build a third
+  fallback library with `QD_LINEAR_TILES`, using `tensor_inline` threadgroup
+  memory and `get_multidimensional_index()` instead of the opaque lane layout.
+  `tile_policy.h` stores a two-bit route per group (native, portable, MMA,
+  linear), and `stage_device.m` qualifies and caches all four libraries.
+- **Decode fusions.** Inkling-2 fuses the attention residual and three
+  input norms (`ink_attn_res_norm3`) and the MoE slot combine with its short
+  convolution (`ink_moe_combine_sconv`). Nemotron-H fuses embedding with the
+  first RMS norm (`nh_embed_q4_norm`) and asks `ink_affine_q4_r*` for
+  `relu2` on 4-bit g64 small batches.
+- **8-bit prompts for more families.** Qwen3.5, Gemma 4 and the shared decoder
+  (Qwen3, Llama 3, GLM-4.7-Flash, GPT-OSS, Mistral Small 4) now accept
+  `--prefill int8` on MLX group-64 4/8-bit matrices for chunks of 64 rows or
+  more; EXL3 stays BF16. Qwen3.5 and Gemma 4 include the prompt mode in their
+  disk prefix keys. Metal 4.1 builds also use native FP8 `matmul2d` for
+  Inkling-2's MXFP8 grouped experts.
+
+**Checks.** `make all` with all five shader libraries, `make portable-test`,
+`make mac-cpu-test`, `tile-policy-test`, `decoder-graph-test`,
+`graph-scratch-test`, `gemma4-park-test`, `inkling2-graph-test`,
+`conversation-park-test`, `hardware-test`, `gemma4-step-graph-test` and
+`muse-glimmer-config-test` passed. `make older-gpu-test` compiled 1,488
+kernels without tensor operations for M1–M5 Max.
+
+In three short exclusive GPU windows on the M5 Max:
+
+- `int8_prefill_gpu_test` and `int8_direct_gpu_test` passed on
+  `stages.metallib`; `int8_direct_gpu_test` also passed on
+  `build/metal41/stages.metallib`. `gemma4_kernels_gpu_test.py` passed 487
+  cases at 4, 5, 6 and 8 bits.
+- `tests/stage_test.py` passed 59/59 on `stages.metallib` and 58/59 (1 skip)
+  on `stages-mma.metallib`. On `stages-linear.metallib` it exposed a race in
+  the linear dense-attention kernel: side 0 overwrote the partial-score tile
+  with softmax weights while side 1 was still reading it, which gave errors up
+  to 4.3 on a 2,048-row attention record. Holding the weights in registers
+  until a barrier fixed it; the linear dense-attention records then matched
+  the tile kernel bit for bit. The remaining linear differences are BF16 ULP
+  rounding on kernels that use MPP accumulation, and `stage_test.py` now
+  allows the same tolerance on `stages-linear.metallib` that it allows on
+  `stages-mma.metallib`.
+- With a 128-token synthetic prompt and 16 greedy tokens, BF16 and 8-bit gave
+  the same output IDs on Qwen3.8 27B, Qwen3 0.6B, Llama 3.2 1B,
+  GLM-4.7-Flash 4-bit, Gemma 4 E2B and Gemma 4 12B. Gemma 4 E4B (MLX 4-bit)
+  matched three tokens and differed at token 4 (`128242` against `37815`).
+  `--prefill auto` reported `int8` on the M5 Max for Qwen3.8 27B, Qwen3 0.6B,
+  Gemma 4 E2B and GLM-4.7-Flash 4-bit; `QUENCH_GPU_FAMILY=9 --prefill int8`
+  fell back to `bf16` on Qwen3.8 27B.
+- Inkling-2 Mini UD-IQ2_XXS (`--no-dspark --copy-drafts`) and
+  Nemotron-3.5-Lightning-30B-A3B 4-bit gave the same output IDs on the
+  baseline `cafeeaac` build and this change for a 128-token synthetic prompt
+  and 16 tokens.
+
+Not covered: score comparisons or speed on real text for the new 8-bit prompt
+families; Gemma 4 assistant calibration; timings for `stages-linear.metallib`
+on hardware where native kernels fail; and the Metal 4.1 FP8 path on an M6
+(only compiled and run on the M5 Max).
+
 ## GPU core scaling and per-Mac calibration
 
 January 2, 2027 on the 48 GiB M5 Max with macOS 27.3 (`dbfa31ea`). The engine
