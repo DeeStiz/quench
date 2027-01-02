@@ -12,6 +12,7 @@
 #include "verify_width.h"
 #include "decoder_graph.h"
 #include "hardware.h"
+#include "int8_prefill.h"
 #include "row_engine.h"
 #include "stage_device.h"
 #include "weights_bind.h"
@@ -577,6 +578,11 @@ static int prewarm(decoder *e) {
   }
   for (int i = 0; !status && i < 3; ++i)
     status = stage_compile_pipelines(sets[i], n[i]);
+  if (!status && e->g.int8_prefill) {
+    uint32_t ni = 0;
+    const char *const *int8_k = qd_int8_kernels(&ni);
+    status = stage_compile_pipelines(int8_k, ni);
+  }
   // The one-row graph already compiled the sink and expert step kernels.
   // Keep extra prompt pipelines out of other families' startup paths.
   if (!status && e->g.c.mxfp4) {
@@ -687,6 +693,7 @@ static int open_engine(decoder *e, const char *directory, const char *metallib, 
                    c->heads == 16 && c->head_dim == 128 && c->qk_norm && !c->f16) ||
                   (c->hidden == 2048 && c->vocab == 128256 && c->layers == 16 &&
                    c->heads == 32 && c->head_dim == 64 && !c->qk_norm && c->f16);
+  g->int8_prefill = !c->exl3 && qd_int8_prefill((qd_prefill)o->prefill, &hw, NULL, 0);
   g->paired_step = measured && c->steps && c->kv_heads == 8 && c->tied && !c->latent &&
                    !c->experts && g->head.format.bits == 4 && g->head.format.group == 64 &&
                    probed && !hw.simulated && !strcmp(hw.gpu, "Apple M5 Max") &&
@@ -727,6 +734,9 @@ static const char *decoder_draft_mode(const qd_adapter *a) {
   const decoder *e = (const decoder *)a;
   return e->run.copier.gram ? "copy" : "plain";
 }
+static const char *decoder_prefill(const qd_adapter *a) {
+  return ((const decoder *)a)->g.int8_prefill ? "int8" : "bf16";
+}
 static const uint16_t *decoder_logits(const qd_adapter *a, uint32_t *count) {
   const decoder *e = (const decoder *)a;
   if (count)
@@ -748,6 +758,7 @@ const qd_adapter_ops qd_decoder_adapter_ops = {
     .warm = decoder_warm,
     .error = decoder_error,
     .draft_mode = decoder_draft_mode,
+    .prefill = decoder_prefill,
     .logits = decoder_logits,
     .logical_layers = decoder_layers,
     .shed_parked = decoder_shed,

@@ -1199,7 +1199,7 @@ static int prewarm_inkling(ink_engine *e) {
   static const char *const kernels[] = {
       "clear_counts",
       "ink_embed_q4_norm", "ink_rmsnorm", "ink_copy_bf16", "ink_attn_res",
-      "ink_attn_res_norm",
+      "ink_attn_res_norm", "ink_attn_res_norm3",
       "ink_msg_down", "ink_msg_apply_norm",
       "quant_affine_q4_r1", "quant_affine_q4_r2", "quant_affine_q4_r3",
       "quant_affine_q4_r4", "quant_affine_q4_r5", "quant_affine_q4_r6",
@@ -1226,7 +1226,7 @@ static int prewarm_inkling(ink_engine *e) {
       "quant_moe_mxfp8_glu_grouped_small", "quant_moe_mxfp8_down_grouped_small",
       "ink_moe_nvfp4_glu_grouped", "ink_moe_nvfp4_down_grouped",
       "ink_moe_mxfp8_glu_grouped", "ink_moe_mxfp8_down_grouped",
-      "ink_moe_combine_slots",
+      "ink_moe_combine_slots", "ink_moe_combine_sconv",
       "vocab_argmax", "vocab_argmax_rows_p1", "vocab_argmax_rows_p2",
       "vocab_topk_pass1", "vocab_topk_pass2",
   };

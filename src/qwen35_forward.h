@@ -62,6 +62,9 @@ struct q35_forward {
   // kernels where the shapes fit. Off: every row keeps the row kernels' bits.
   // The scratch requests are the same either way.
   int matrix_prefill;
+  // Opt-in 8-bit activation prefill (--prefill int8 / auto on M5+): uses
+  // int8_pack_g64 + int8_affine_q{4,8}_g64[_swiglu] for MLX affine g64 layers.
+  int int8_prefill;
   int kv_q4; // NVFP4 attention caches (opt-in; head_dim 256)
   // Decode steps and verify blocks take the src/step_ops.metal kernels
   // (needs q35_forward_steps). Off: the kernels of a one-row prefill chunk.

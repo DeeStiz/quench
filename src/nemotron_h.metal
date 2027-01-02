@@ -58,6 +58,38 @@ kernel void nh_embed_q4(device const uint *ids, device const FileWord *codes,
   }
 }
 
+// Quantized embedding fused with layer 0's RMSNorm (bit-exact with
+// nh_embed_q4 + nh_rmsnorm). Writes both x (residual) and h (normed).
+// p: H (<= 4096), eps_bits. Grid (1, rows, 1), width 256.
+kernel void nh_embed_q4_norm(device const uint *ids,
+                             device const FileWord *codes,
+                             device const FileBF16 *scales,
+                             device const FileBF16 *biases, device const B *w,
+                             device B *out_x, device B *out_h, NH_P, NH_GROUP,
+                             NH_TID, NH_SG, NH_LANE) {
+  uint H = p[0], row = g.y;
+  float eps = as_type<float>(p[1]);
+  ulong wb = ulong(ids[row]) * H, sb = ulong(ids[row]) * (H / 64u);
+  ulong base = ulong(row) * H;
+  float v[16];
+  uint n = 0;
+  float sq = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    uint word = codes[(wb + c) >> 3];
+    float q = float((word >> ((c & 7u) * 4u)) & 15u);
+    float sc = float(scales[sb + c / 64u]), bi = float(biases[sb + c / 64u]);
+    float x = nh_bf(nh_bf(sc * q) + bi);
+    out_x[base + c] = B(x);
+    v[n++] = x;
+    sq = fma(x, x, sq);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(nh_sum256(sq, sm, sg, lane) / float(H) + eps);
+  n = 0;
+  for (uint c = tid; c < H; c += 256u)
+    out_h[base + c] = B(float(w[c]) * nh_bf(v[n++] * inv));
+}
+
 // ---- RMSNorm (mx.fast.rms_norm: w * bf16(x * rsqrt(mean(x^2) + eps))) -------
 // p: H, eps_bits, in_row_offset, out_row_offset. Grid (1, rows, 1), width 256.
 kernel void nh_rmsnorm(device const B *x, device const B *w, device B *out,

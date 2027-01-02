@@ -475,6 +475,14 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
            B(blocks, cur_x, l->attn_query, l->input_norm, q_in),
            P(H, n_blocks, rows, padded, 0, eps_u, 0), 1, rows, 1, 256);
       k_in = v_in = q_in;
+    } else if (!l->is_sliding && !use_msg) {
+      q_in = scratch_alloc(g, (uint64_t)padded * H * 2);
+      k_in = scratch_alloc(g, (uint64_t)padded * H * 2);
+      v_in = scratch_alloc(g, (uint64_t)padded * H * 2);
+      EMIT(&b, "ink_attn_res_norm3",
+           B(blocks, cur_x, l->attn_query, l->q_norm, l->k_norm, l->v_norm,
+             q_in, k_in, v_in),
+           P(H, n_blocks, rows, padded, eps_u), 1, rows, 1, 256);
     } else {
       uint32_t n_q = l->is_sliding ? 1u : 3u;
       uint32_t mixed = scratch_alloc(g, (uint64_t)n_q * rows * H * 4);
@@ -489,37 +497,31 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
           l->is_sliding ? l->input_norm : l->v_norm,
       };
       uint32_t outs[3] = {q_in, k_in, v_in};
-      if (use_msg) {
-        uint32_t msg_h[3], msg_y[3];
-        for (uint32_t s = 0; s < 3; ++s) {
-          msg_h[s] = scratch_alloc(g, (uint64_t)rows * g->gate_rank * 4);
-          msg_y[s] = scratch_alloc(g, (uint64_t)rows * H * 4);
-        }
-        // Emit all 3 down projections together (parallel across 48 TGs!),
-        // then all 3 apply projections together (54 TGs!), then all 3 norms!
-        for (uint32_t s = 0; s < 3; ++s) {
-          uint32_t x_off = l->is_sliding ? 0u : s * rows;
-          EMIT(&b, "ink_msg_down",
-               B(mixed, messages, l->ctrl[s].down, msg_h[s]),
-               P(H, g->gate_rank, x_off, s * rows, eps_u), g->gate_rank / 4u,
-               rows, 1, 128);
-        }
-        for (uint32_t s = 0; s < 3; ++s) {
-          uint32_t x_off = l->is_sliding ? 0u : s * rows;
-          EMIT(&b, "ink_msg_apply_norm",
-               B(mixed, messages, msg_h[s], l->ctrl[s].forget, l->ctrl[s].gain,
-                 msg_y[s]),
-               P(H, g->gate_rank, x_off, s * rows), (H + 127u) / 128u, rows, 1,
-               128);
-        }
-        for (uint32_t s = 0; s < 3; ++s)
-          EMIT(&b, "ink_rmsnorm", B(msg_y[s], norms[s], outs[s]),
-               P(H, eps_u, 1, 0), 1, rows, 1, 256);
-      } else {
-        for (uint32_t s = 0; s < 3; ++s)
-          EMIT(&b, "ink_rmsnorm", B(mixed, norms[s], outs[s]),
-               P(H, eps_u, 1, s * rows), 1, rows, 1, 256);
+      uint32_t msg_h[3], msg_y[3];
+      for (uint32_t s = 0; s < 3; ++s) {
+        msg_h[s] = scratch_alloc(g, (uint64_t)rows * g->gate_rank * 4);
+        msg_y[s] = scratch_alloc(g, (uint64_t)rows * H * 4);
       }
+      // Emit all 3 down projections together (parallel across 48 TGs!),
+      // then all 3 apply projections together (54 TGs!), then all 3 norms!
+      for (uint32_t s = 0; s < 3; ++s) {
+        uint32_t x_off = l->is_sliding ? 0u : s * rows;
+        EMIT(&b, "ink_msg_down",
+             B(mixed, messages, l->ctrl[s].down, msg_h[s]),
+             P(H, g->gate_rank, x_off, s * rows, eps_u), g->gate_rank / 4u,
+             rows, 1, 128);
+      }
+      for (uint32_t s = 0; s < 3; ++s) {
+        uint32_t x_off = l->is_sliding ? 0u : s * rows;
+        EMIT(&b, "ink_msg_apply_norm",
+             B(mixed, messages, msg_h[s], l->ctrl[s].forget, l->ctrl[s].gain,
+               msg_y[s]),
+             P(H, g->gate_rank, x_off, s * rows), (H + 127u) / 128u, rows, 1,
+             128);
+      }
+      for (uint32_t s = 0; s < 3; ++s)
+        EMIT(&b, "ink_rmsnorm", B(msg_y[s], norms[s], outs[s]),
+             P(H, eps_u, 1, 0), 1, rows, 1, 256);
     }
 
     // --- Self-Attention projections + k/v sconv + head prep + attention + o_proj ---
@@ -671,13 +673,14 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
 
     uint32_t mid =
         l->glu_type ? 0 : scratch_alloc(g, (uint64_t)rows * g->top_k * g->inter_size * 2);
-    uint32_t moe_out = scratch_alloc(g, (uint64_t)padded * H * 2);
+    uint32_t moe_out = l->glu_type ? scratch_alloc(g, (uint64_t)padded * H * 2) : 0;
+    uint32_t slot_out = 0;
     if (l->glu_type) {
       emit_packed_experts(&b, l, mlp_in, tk_ids, tk_wts, rows, moe_out);
     } else if (rows == 1u) {
       // Shared parallel 8-expert 0%-idle-lane single-token MoE (16-lane NVFP4
       // GLU, 8-lane NVFP4 down & MXFP8; 36 KiB slot_out stays L2-resident!).
-      uint32_t slot_out = scratch_alloc(g, (uint64_t)g->top_k * H * 2u);
+      slot_out = scratch_alloc(g, (uint64_t)g->top_k * H * 2u);
       if (!l->is_mxfp8) {
         EMIT(&b, "quant_moe_nvfp4_glu_r1",
              B(mlp_in, tk_ids, l->gw, l->gs, l->gs2, l->uw, l->us, l->us2, mid),
@@ -695,8 +698,6 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
              B(mid, tk_ids, l->dw, l->ds, slot_out),
              P(H, g->inter_size, g->top_k), (H + 15u) / 16u, g->top_k, 1, 128);
       }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, 1u, g->top_k), ((H >> 2) + 255u) / 256u, 1, 1, 256);
     } else if (rows <= 8u) {
       // Compact active-expert 0%-idle-lane small-batch (R=2..8 verify) MoE:
       // grid.y = min(E, rows*top_k) eliminates 50-85% empty expert TGs!
@@ -705,7 +706,7 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
       uint32_t offsets = scratch_alloc(g, (g->n_experts + 1u) * 4u);
       uint32_t sorted = scratch_alloc(g, (uint64_t)total_slots * 4u);
       uint32_t active = scratch_alloc(g, (uint64_t)cap_act * 4u);
-      uint32_t slot_out = scratch_alloc(g, (uint64_t)total_slots * H * 2u);
+      slot_out = scratch_alloc(g, (uint64_t)total_slots * H * 2u);
       EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, active),
            P(total_slots, g->n_experts, cap_act), 1, 1, 1, 128);
       if (!l->is_mxfp8) {
@@ -728,13 +729,11 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
              P(H, g->inter_size, g->n_experts), (H + 15u) / 16u, cap_act, 1,
              128);
       }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, rows, g->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
     } else {
       // Grouped expert prefill (bucket-sort by expert, NAX 16x32x16!).
       uint32_t offsets = scratch_alloc(g, (g->n_experts + 1u) * 4u);
       uint32_t sorted = scratch_alloc(g, (uint64_t)rows * g->top_k * 4u);
-      uint32_t slot_out = scratch_alloc(g, (uint64_t)rows * g->top_k * H * 2u);
+      slot_out = scratch_alloc(g, (uint64_t)rows * g->top_k * H * 2u);
       EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, g->dummy),
            P(rows * g->top_k, g->n_experts, 0), 1, 1, 1, 128);
       if (!l->is_mxfp8) {
@@ -755,17 +754,22 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
              B(mid, offsets, sorted, l->dw, l->ds, slot_out),
              P(H, g->inter_size), H / 32u, g->n_experts, 1, 128);
       }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, rows, g->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
     }
 
     // Post-MLP sconv + add FP32 residual -> BF16 next_x!
     uint32_t next_x = (cur_x == x_a) ? x_b : x_a;
     uint32_t mlp_fl = 1u | 4u | (capture_snap ? 8u : 0u); // add FP32 residual, BF16 out
     uint32_t snap_m = capture_snap ? st->snap_mlp : g->dummy;
-    EMIT(&b, "ink_sconv_static",
-         B(moe_out, l->mlp_sconv_w, st->conv_mlp, next_x, residual, snap_m),
-         P(H, rows, mlp_fl), (H + 255u) / 256u, 1, 1, 256);
+    if (l->glu_type) {
+      EMIT(&b, "ink_sconv_static",
+           B(moe_out, l->mlp_sconv_w, st->conv_mlp, next_x, residual, snap_m),
+           P(H, rows, mlp_fl), (H + 255u) / 256u, 1, 1, 256);
+    } else {
+      EMIT(&b, "ink_moe_combine_sconv",
+           B(slot_out, tk_wts, l->mlp_sconv_w, st->conv_mlp, next_x, residual,
+             snap_m),
+           P(H, rows, g->top_k, mlp_fl), (H + 255u) / 256u, 1, 1, 256);
+    }
     cur_x = next_x;
     if (g->tap)
       EMIT(&b, "ink_copy_bf16", B(cur_x, g->tap), P(H, 1, v, rows - 1u),

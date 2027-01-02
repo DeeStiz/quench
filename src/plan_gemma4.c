@@ -222,6 +222,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     for (uint32_t i = 0; i < GEMMA4_MOE_SCRATCH; ++i)
       scratch(p, moe_bytes[i]);
   }
+  if (o->int8_prefill) {
+    size_t i8_c = 0, i8_s = 0;
+    gemma4_int8_scratch_sizes(&g, (uint32_t)k, &i8_c, &i8_s);
+    scratch(p, i8_c);
+    scratch(p, i8_s);
+  }
   p->media = media(s, g.hidden);
   p->state += 1u << 20; // small buffers (measured residual)
   return 0;

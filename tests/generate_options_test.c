@@ -72,9 +72,15 @@ int main(void) {
   assert(!st);
   o = resolve(QD_ARCH_QWEN4, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
   assert(!st && o.prefill == QD_PREFILL_INT8);
-  o = resolve(QD_ARCH_GEMMA4, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_AUTO}, &st);
-  assert(!st);
+  o = resolve(QD_ARCH_QWEN35, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
+  assert(!st && o.prefill == QD_PREFILL_INT8);
   o = resolve(QD_ARCH_GEMMA4, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
+  assert(!st && o.prefill == QD_PREFILL_INT8);
+  o = resolve(QD_ARCH_QWEN3, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
+  assert(!st && o.prefill == QD_PREFILL_INT8);
+  o = resolve(QD_ARCH_INKLING2, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_AUTO}, &st);
+  assert(!st);
+  o = resolve(QD_ARCH_INKLING2, 64, 0, (qd_engine_options){.prefill = QD_PREFILL_INT8}, &st);
   assert(st);
   // Loop depth: only families with an ACE loop sidecar.
   char error[256];

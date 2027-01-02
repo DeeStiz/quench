@@ -56,6 +56,7 @@ typedef struct {
 typedef struct {
   qd_decoder_config c;
   bool paired_step; // measured fused KV + terminal inverse RMS combination
+  bool int8_prefill; // opt-in 8-bit prompt projections (--prefill int8)
   bool split;       // routed experts paged from SSD: record graph cuts after each router
   bool step_mode;   // set by build: true for step/verify, false for chunk
   uint32_t cut_count;

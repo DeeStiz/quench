@@ -28,6 +28,9 @@ uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed);
 // Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
 int gemma4_park_disk_key(const char *model_dir, const char *library_path,
                          uint32_t capacity, uint32_t chunk, uint8_t key[32]);
+int gemma4_park_disk_key_mode(const char *model_dir, const char *library_path,
+                              int int8_prefill, uint32_t capacity,
+                              uint32_t chunk, uint8_t key[32]);
 int gemma4_park_disk_open(gemma4_park *p, const char *root, uint64_t budget,
                           const uint8_t key[32], char *err, size_t err_size);
 void gemma4_park_disk_close(gemma4_park *p);

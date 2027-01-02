@@ -1119,11 +1119,11 @@ class Check(unittest.TestCase):
         # 2,455,040 and 709,890,048 (Inkling-2 Mini --mtp 0). A Qwen3.5 decode
         # step's attention records (1,056,768 here) are larger than any buffer
         # of an 8-row chunk and fit in a long chunk's.
-        measured = (("lightning", LIGHTNING, ("--plain",), 1495680, 495117056),
+        measured = (("lightning", LIGHTNING, ("--plain",), 1436288, 495117056),
                     ("qwen35-4b", qwen35(2560, 9216, True), ("--plain",), 2264064, 306456576),
                     ("dust-9b", qwen35(4096, 12288, False), ("--plain",), 2565120, 381960192),
                     # quench-generate --mtp 0
-                    ("inkling-mini", INKLING, ("--plain",), 2266560, 578851904))
+                    ("inkling-mini", INKLING, ("--plain",), 2229696, 569414720))
         for name, config, extra, short, long in measured:
             write_model(self.root / name, config, TENSORS)
             request = ("--tokens", "64", *extra)
@@ -1157,7 +1157,7 @@ class Check(unittest.TestCase):
         # Lightning's block is planned at the end of the context: eight rows,
         # 32 heads and 64 parts of 130 F32 values.
         self.assertEqual(self.scratch(model, "--chunk", "8", "--prompt", "8", "--tokens", "64"),
-                         1495680 + 8 * 32 * 64 * 130 * 4)
+                         1436288 + 8 * 32 * 64 * 130 * 4)
         self.assertEqual(self.scratch(model, "--chunk", "2048", "--prompt", "8", "--tokens", "64"),
                          495117056)
         # A smaller chunk holds less.
@@ -1166,16 +1166,16 @@ class Check(unittest.TestCase):
         # drafts in steps of up to eight rows; they run in the chunk's buffers.
         inkling = self.root / "inkling-mini"
         self.assertEqual(self.scratch(inkling, "--chunk", "2048", "--prompt", "2500", "--tokens",
-                                      "64"), 578851904)
+                                      "64"), 569414720)
         checkpoint = os.environ.get("QUENCH_TEST_INKLING2", str(
             Path.home() / "models/lmstudio-community/Inkling-2-Mini-MLX-4bit"))
         if Path(checkpoint, "mtp.safetensors").exists():
             # With the DSpark sidecar (before: 7,749,248 measured, and
             # 727,840,768 planned for 723,647,488 measured).
             self.assertEqual(self.scratch(checkpoint, "--chunk", "8", "--prompt", "8", "--tokens",
-                                          "64"), 2266560)
+                                          "64"), 2229696)
             self.assertEqual(self.scratch(checkpoint, "--chunk", "2048", "--prompt", "2500",
-                                          "--tokens", "64"), 578851904)
+                                          "--tokens", "64"), 569414720)
 
     def test_glimmer_prefill(self):
         # 8-bit prompts hold one batch's codes and steps of the widest input
@@ -1195,9 +1195,13 @@ class Check(unittest.TestCase):
         self.assertEqual(self.scratch(model, "--chunk", "63", "--prefill", "int8"),
                          self.scratch(model, "--chunk", "63"))
         self.assertEqual(self.scratch(model, "--prefill", "int8", "--gpu-family", "9"), plain)
-        # A family without the kernels refuses the option instead of ignoring it.
+        # MLX g64 families accept --prefill int8 and add block-64 scratch.
         write_model(self.root / "q35", QWEN35, TENSORS)
-        _, r = self.check(str(self.root / "q35"), "--prefill", "int8")
+        q35_plain = self.scratch(self.root / "q35")
+        self.assertGreater(self.scratch(self.root / "q35", "--prefill", "int8"), q35_plain)
+        # A family without the kernels refuses the option instead of ignoring it.
+        write_model(self.root / "ink_no_i8", INKLING, TENSORS)
+        _, r = self.check(str(self.root / "ink_no_i8"), "--prefill", "int8")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no 8-bit prompt processing", r.stderr + r.stdout)
 

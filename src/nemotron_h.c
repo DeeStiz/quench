@@ -1048,7 +1048,7 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
 // ---- Lifecycle -------------------------------------------------------------
 
 static const char *const nh_kernels[] = {
-    "nh_embed_q4", "nh_rmsnorm", "nh_add", "nh_add_norm", "nh_relu2", "nh_conv", "nh_ssm",
+    "nh_embed_q4", "nh_embed_q4_norm", "nh_rmsnorm", "nh_add", "nh_add_norm", "nh_relu2", "nh_conv", "nh_ssm",
     "nh_gated_norm", "nh_kv_append", "nh_attn_decode", "kv_decode_reduce_d128", "nh_moe_route", "nh_moe_fc1", "nh_moe_fc2",
     "nh_moe_plan", "nh_moe_pack", "nh_moe_combine",
     "ink_affine_q4_r1", "ink_affine_q4_r2", "ink_affine_q4_r3",

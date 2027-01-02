@@ -453,6 +453,7 @@ static const qd_signature signatures[] = {
     {"ink_copy_bf16", 2, BIT(1), 0},
     {"ink_attn_res", 4, BIT(3), 0},
     {"ink_attn_res_norm", 5, BIT(4), 0},
+    {"ink_attn_res_norm3", 9, BIT(6) | BIT(7) | BIT(8), 0},
     {"ink_msg_down", 4, BIT(3), 0},
     {"ink_msg_apply_norm", 6, BIT(5), 0},
     {"ink_affine_q4_r1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
@@ -483,8 +484,10 @@ static const qd_signature signatures[] = {
     {"ink_moe_mxfp8_glu_grouped", 8, BIT(7), BIT(3) | BIT(4) | BIT(5) | BIT(6)},
     {"ink_moe_mxfp8_down_grouped", 6, BIT(5), BIT(3) | BIT(4)},
     {"ink_moe_combine_slots", 3, BIT(2), 0},
+    {"ink_moe_combine_sconv", 7, BIT(3) | BIT(4) | BIT(6), 0},
     // Nemotron-H architecture adapter kernels (src/nemotron_h.metal).
     {"nh_embed_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"nh_embed_q4_norm", 7, BIT(5) | BIT(6), BIT(1) | BIT(2) | BIT(3)},
     {"nh_rmsnorm", 3, BIT(2), 0},
     {"nh_add", 3, BIT(2), 0},
     {"nh_add_norm", 6, BIT(4) | BIT(5), 0},

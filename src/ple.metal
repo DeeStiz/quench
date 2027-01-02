@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "mpp_accumulator.h"
 using namespace metal;
@@ -415,10 +416,128 @@ kernel void affine_short_nax_fast(device const bfloat *x,
   PleUnpackFast<BITS, TABLE> u = {codes, scales, biases, k, ctz(group_size)};
   ple_short_mma(x, out, k, n, rows, col, sg, lane, partial, u);
 #else
-  uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
-  uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
   uint ngroups = k / group_size;
   uint steps_per_group = group_size >> 4; // 4 for group=64, 2 for group=32
+#ifdef QD_LINEAR_TILES
+  // Layout-independent MPP short projection: each simdgroup stages its 16x16
+  // input slice and 32x16 raw-code weight slice in threadgroup memory and reads
+  // destination elements through get_multidimensional_index() (Apple10/11+ safe).
+  threadgroup bfloat x_sh[8][16 * 16];
+  threadgroup bfloat w_sh[8][32 * 16];
+  threadgroup float xsum[8][16];
+  threadgroup float part[8][16 * 32];
+  using t_a = tensor<threadgroup bfloat, extents<int, 16, 16>, tensor_inline>;
+  using t_b = tensor<threadgroup bfloat, extents<int, 16, 32>, tensor_inline>;
+  t_a ta(x_sh[sg], extents<int, 16, 16>());
+  t_b tb(w_sh[sg], extents<int, 16, 32>());
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto acc = mma.template get_destination_cooperative_tensor<t_a, t_b, float>();
+  auto grp = mma.template get_destination_cooperative_tensor<t_a, t_b, float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i))
+      acc[i] = 0.f;
+  uint xr = lane >> 1;
+  uint xhalf = (lane & 1u) * 8u;
+  uint wrow = col + lane;
+  for (uint g = sg; g < ngroups; g += 8u) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < grp.get_capacity(); ++i)
+      if (grp.is_valid_element(i))
+        grp[i] = 0.f;
+    float rs = 0.f;
+    uint gbase = g * group_size;
+    for (uint step = 0; step < steps_per_group; ++step) {
+      uint base = gbase + 16u * step;
+      if (xr < rows) {
+        bfloat4 v0 = *(device const bfloat4 *)(x + xr * k + base + xhalf);
+        bfloat4 v1 = *(device const bfloat4 *)(x + xr * k + base + xhalf + 4u);
+        *(threadgroup bfloat4 *)(x_sh[sg] + xr * 16u + xhalf) = v0;
+        *(threadgroup bfloat4 *)(x_sh[sg] + xr * 16u + xhalf + 4u) = v1;
+        rs += ((float(v0.x) + float(v0.y)) + (float(v0.z) + float(v0.w))) +
+              ((float(v1.x) + float(v1.y)) + (float(v1.z) + float(v1.w)));
+      } else {
+        *(threadgroup bfloat4 *)(x_sh[sg] + xr * 16u + xhalf) = bfloat4(0);
+        *(threadgroup bfloat4 *)(x_sh[sg] + xr * 16u + xhalf + 4u) = bfloat4(0);
+      }
+      threadgroup bfloat *wd = w_sh[sg] + lane * 16u;
+#pragma clang loop unroll(full)
+      for (uint blk = 0; blk < 4u; ++blk) {
+        uint elem = wrow * k + base + blk * 4u;
+        if (BITS == 8) {
+          uint w = uint(codes[elem >> 2]);
+          wd[blk * 4u + 0u] = bfloat(float(w & 255u));
+          wd[blk * 4u + 1u] = bfloat(float((w >> 8) & 255u));
+          wd[blk * 4u + 2u] = bfloat(float((w >> 16) & 255u));
+          wd[blk * 4u + 3u] = bfloat(float(w >> 24));
+        } else if (BITS == 3) {
+          uint half_block = (elem >> 2) & 1u;
+          packed_uchar3 b = *(device const packed_uchar3 *)(
+              (device const uchar *)codes + (elem >> 3) * 3u);
+          uint w = (uint(b[0]) | (uint(b[1]) << 8) | (uint(b[2]) << 16)) >> (half_block * 12u);
+          wd[blk * 4u + 0u] = bfloat(float(w & 7u));
+          wd[blk * 4u + 1u] = bfloat(float((w >> 3) & 7u));
+          wd[blk * 4u + 2u] = bfloat(float((w >> 6) & 7u));
+          wd[blk * 4u + 3u] = bfloat(float((w >> 9) & 7u));
+        } else if (BITS != 4) {
+          uint half_block = (elem >> 2) & 1u;
+          packed_uchar3 b = *(device const packed_uchar3 *)(
+              (device const uchar *)codes + (elem >> 3) * BITS + half_block * (BITS / 2));
+          uint w = uint(b[0]) | uint(b[1]) << 8 | uint(b[2]) << 16;
+          w >>= half_block * (BITS % 2) * 4u;
+          constexpr uint MASK = (1u << BITS) - 1u;
+#pragma clang loop unroll(full)
+          for (uint c = 0; c < 4u; ++c)
+            wd[blk * 4u + c] = bfloat(float((w >> (BITS * c)) & MASK));
+        } else {
+          uint w = uint(codes[elem >> 3]) >> ((elem & 4u) << 2);
+          wd[blk * 4u + 0u] = bfloat(float(w & 15u));
+          wd[blk * 4u + 1u] = bfloat(float((w >> 4) & 15u));
+          wd[blk * 4u + 2u] = bfloat(float((w >> 8) & 15u));
+          wd[blk * 4u + 3u] = bfloat(float((w >> 12) & 15u));
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      mma.run(ta, tb, grp);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    rs += simd_shuffle_xor(rs, 1);
+    if (!(lane & 1u))
+      xsum[sg][xr] = rs;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < grp.get_capacity(); ++i)
+      if (grp.is_valid_element(i)) {
+        auto xy = grp.get_multidimensional_index(i);
+        uint idx = (col + uint(xy[0])) * ngroups + g;
+        acc[i] += fma(grp[i], float(scales[idx]), xsum[sg][uint(xy[1])] * float(biases[idx]));
+      }
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); ++i)
+    if (acc.is_valid_element(i)) {
+      auto xy = acc.get_multidimensional_index(i);
+      part[sg][uint(xy[1]) * 32u + uint(xy[0])] = acc[i];
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint tid = sg * 32u + lane;
+#pragma clang loop unroll(full)
+  for (uint e = 0; e < 2u; ++e) {
+    uint idx = tid + e * 256u;
+    uint r = idx >> 5, c = idx & 31u;
+    if (r < rows) {
+      float sum = 0.f;
+      for (uint z = 0; z < 8u; ++z)
+        sum += part[z][idx];
+      out[r * n + col + c] = bfloat(sum);
+    }
+  }
+#else
+  uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
+  uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
@@ -528,6 +647,7 @@ kernel void affine_short_nax_fast(device const bfloat *x,
       out[row * n + col + 16u * (i / 8u) + fn + (i & 3u)] = bfloat(sum);
     }
   }
+#endif
 #endif
 }
 #define AFFINE_SHORT(NAME, BITS, TABLE)                                          \

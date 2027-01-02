@@ -8,6 +8,7 @@
 // builds one graph for.
 #include "../src/affine_format.h"
 #include "../src/inkling2_graph.h"
+#include "../src/int8_prefill.h"
 #include "../src/nemotron_h_graph.h"
 #include "../src/muse_glimmer_graph.h"
 #include "../src/qwen35_forward.h"
@@ -292,18 +293,25 @@ static void nemotron_h(void) {
   assert(narrow.calls == calls);
   qd_scratch_free(&g->scratch);
 
-  // One row at position 0 takes 18 buffers, created in this order (the sizes
-  // are worked out in tests/scratch_pool_test.c, whose replay of these
-  // requests this builder must match): four residuals; Mamba's in_proj, conv,
-  // y, gn and out_proj; MoE's ids, wts, mid, sh_up, act and sh_down (routed
+  // One row at position 0 takes 17 buffers, created in this order: four
+  // residuals; Mamba's in_proj, conv, y, gn and out_proj; MoE's ids, wts, mid,
+  // sh_up (fused with relu2 on rows <= 8, eliminating act) and sh_down (routed
   // reuses out_proj's); attention's k, v and four parts (q, att and o reuse).
   static const uint64_t row[] = {5376, 5376, 5376, 5376, 20608, 12288, 8192, 8192, 5376,
-                                 64,   64,   22272, 7424, 7424, 5376,  512,  512,  66560};
+                                 64,   64,   22272, 7424, 5376,  512,  512,  66560};
   backend b;
   g->scratch = pool(&f, &b);
-  assert(!nemotron_step(0, 1, 1));
-  assert(b.calls == 18 && !memcmp(b.size, row, sizeof row) && g->scratch.bytes == 186368);
-  assert(!nemotron_step(1, 1, 1) && b.calls == 18); // the next ID takes the same buffers
+  uint32_t row_ops = 0;
+  assert(!nh_graph_forward(g, 0, 1, 1, ops, NH_MAX_OPS, &row_ops));
+  assert(b.calls == 17 && !memcmp(b.size, row, sizeof row) && g->scratch.bytes == 178944);
+  uint32_t n_embed_norm = 0, n_relu2 = 0, n_rmsnorm = 0;
+  for (uint32_t i = 0; i < row_ops; ++i) {
+    n_embed_norm += !strcmp(ops[i].kernel, "nh_embed_q4_norm");
+    n_relu2 += !strcmp(ops[i].kernel, "nh_relu2");
+    n_rmsnorm += !strcmp(ops[i].kernel, "nh_rmsnorm");
+  }
+  assert(n_embed_norm == 1 && !n_relu2 && !n_rmsnorm);
+  assert(!nemotron_step(1, 1, 1) && b.calls == 17); // the next ID takes the same buffers
   qd_scratch_free(&g->scratch);
 
   g->scratch = pool(&f, &b);
@@ -335,10 +343,9 @@ static void nemotron_h(void) {
   qd_scratch_free(&g->scratch);
 
   // quench-generate, 64 output IDs: 8 prompt IDs, then 2,500 in chunks of
-  // 2,048 and 452 rows. Before the pool reused larger buffers its engine
-  // reported 1,676,672 and 666,924,224 bytes (the remainder's own sizes were
-  // 171,559,616 of them).
-  assert(generation(&f, 8, 64, 8) == 1495680);
+  // 2,048 and 452 rows. Fusing sh_up + relu2 on rows <= 8 eliminates the
+  // 59,392-byte act buffer on 8-row chunks (1,495,680 -> 1,436,288).
+  assert(generation(&f, 8, 64, 8) == 1436288);
   assert(generation(&f, 2500, 64, 2048) == 495117056);
   assert(generation(&f, 2048, 1, 2048) == 495117056);
   assert(generation(&f, 2500, 1, 2048) == 495117056);
@@ -529,6 +536,31 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   assert(d.slots == 1008);
   g->draft = NULL;
   qwen35_copies = 0;
+  // Opt-in --prefill int8 for MLX g64 models allocates codes + steps once and
+  // emits int8_pack_g64 + int8_affine_q4_g64[_swiglu] for chunks >= 64 rows.
+  if (hidden == 2560) {
+    assert(!qd_int8_register());
+    const qd_matrix m4 = {STATE, STATE, STATE, 4, 64};
+    for (uint32_t i = 0; i < g->c.layers; ++i) {
+      q35_layer *L = &g->layer[i];
+      L->q = L->k = L->v = L->o = L->qkv = L->z = L->a = L->b = L->out = m4;
+      L->gate = L->up = L->down = m4;
+    }
+    g->int8_prefill = 1;
+    backend b;
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_prime(512));
+    uint64_t opened = g->scratch.bytes;
+    uint32_t count = 0;
+    assert(!q35_forward_build(g, 0, 64, 1, ops, Q35_MAX_OPS, &count));
+    assert(kernels(count, "int8_pack_g64") > 0 &&
+           kernels(count, "int8_affine_q4_g64") > 0 &&
+           kernels(count, "int8_affine_q4_g64_swiglu") == 32);
+    assert(!q35_forward_build(g, 0, 512, 1, ops, Q35_MAX_OPS, &count));
+    assert(g->scratch.bytes == opened);
+    qd_scratch_free(&g->scratch);
+    g->int8_prefill = 0;
+  }
   position(&f, 65536, 1);
   free(g);
 }
@@ -718,12 +750,13 @@ static ink_graph *inkling_graph(const char *dir, uint32_t chunk, uint32_t capaci
 static void inkling2(void) {
   const char *dir = config("inkling", mini);
   // quench-generate --mtp 0 (no drafter, one row a step), which prewarms the
-  // one-row verify graph and sizes the sliding caches by its chunk. Before
-  // the pool reused larger buffers: 2,455,040 and 709,890,048 bytes.
+  // one-row verify graph and sizes the sliding caches by its chunk. Fusing
+  // ink_moe_combine_sconv eliminates moe_out (2,266,560 -> 2,229,696 and
+  // 578,851,904 -> 569,414,720 bytes).
   static const struct {
     uint32_t prompt, chunk;
     uint64_t bytes;
-  } runs[] = {{8, 8, 2266560}, {2500, 2048, 578851904}};
+  } runs[] = {{8, 8, 2229696}, {2500, 2048, 569414720}};
   for (uint32_t i = 0; i < 2; ++i) {
     ink_graph *g = inkling = inkling_graph(dir, runs[i].chunk, runs[i].prompt + 63);
     const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2, .prewarm = 1,
@@ -756,7 +789,7 @@ static void inkling2(void) {
         char name[32];
         snprintf(name, sizeof name, "ink %u%s%s", chunk, q4 ? " q4" : "", drafts ? " ds" : "");
         uint64_t bytes = long_lived(name, &f, chunk, 8);
-        assert(chunk != 2048 || drafts || bytes == 578851904);
+        assert(chunk != 2048 || drafts || bytes == 569414720);
         free(served);
       }
   ink_graph *g = inkling = inkling_graph(dir, 2048, 65536);
@@ -765,7 +798,9 @@ static void inkling2(void) {
                     .step = inkling_step, .parts = ink_graph_parts,
                       .prime = inkling_prime};
 
-  // A one-row verify step takes 41 buffers in this order up to position 256,
+  // A one-row verify step takes 40 buffers in this order up to position 256
+  // (ink_moe_combine_sconv eliminates moe_out, and ink_attn_res_norm3 moves
+  // the 27,648-byte 3-query FP32 mixed buffer to the first use_msg full layer),
   // and past it one more, the eight parts of a sliding layer's split
   // attention (24 heads x 8 parts x 130 values x 4 bytes), after the 16th.
   // Sampling, with or without the head's shortlist pass, and the rollback
@@ -773,10 +808,10 @@ static void inkling2(void) {
   static const uint64_t row[] = {
       4608, 4608, 18432, 4608, 4608,  4608,  4608, 6144, 2048, 2048, 768,
       6144, 64,   2048,  2048, 6144,  4608,  9216, 4608, 512,  64,   64,
-      18432, 4608, 36864, 27648, 4608, 64,   64,   4608, 256,  9216, 256,
-      9216, 256,  9216,  9216, 9216,  256,   9216, 36864};
+      18432, 36864, 4608, 4608, 64,   64,    256,  9216, 256,  9216, 256,
+      9216,  9216,  9216, 256,  9216, 36864, 27648};
   enum { ROW = sizeof row / sizeof *row, SPLIT_AT = 16 };
-  static_assert(ROW == 41);
+  static_assert(ROW == 40);
   for (int request = 0; request < 8; ++request) {
     int snapshot = request & 1, sampling = request >> 1;
     g->sampling = sampling != 0;

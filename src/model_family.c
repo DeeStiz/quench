@@ -91,7 +91,8 @@ static const qd_model_family k_families[] = {
                 {"qwen3_next", QD_ABSENT, "Qwen3NextForCausalLM"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
-                        QD_CAP_NVFP4 | QD_CAP_KV_Q8 | QD_CAP_DFLASH | QD_CAP_SSD_EXPERTS,
+                        QD_CAP_NVFP4 | QD_CAP_KV_Q8 | QD_CAP_DFLASH | QD_CAP_SSD_EXPERTS |
+                        QD_CAP_INT8_PREFILL,
         .dflash_min_rows = 2,
         .dflash_max_rows = 8, // Q35_VERIFY_ROWS
     },
@@ -103,7 +104,8 @@ static const qd_model_family k_families[] = {
                 {"gemma4", "gemma4_text", NULL}, {"gemma4_text", QD_ABSENT, NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_COPIES |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_PARK_DISK | QD_CAP_IMAGE |
-                        QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS | QD_CAP_DFLASH,
+                        QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS | QD_CAP_DFLASH |
+                        QD_CAP_INT8_PREFILL,
         .tokenizer_quirks = QD_TOK_GEMMA_BPE,
         .dflash_min_rows = 2,
         .dflash_max_rows = 8, // GEMMA4_STEP_ROWS
@@ -161,7 +163,7 @@ static const qd_model_family k_families[] = {
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_KV_Q8 |
-                        QD_CAP_SSD_EXPERTS,
+                        QD_CAP_SSD_EXPERTS | QD_CAP_INT8_PREFILL,
     },
     {
         .arch = QD_ARCH_LLAMA,
@@ -171,7 +173,8 @@ static const qd_model_family k_families[] = {
         .architecture = "LlamaForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_KV_Q8,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_KV_Q8 |
+                        QD_CAP_INT8_PREFILL,
     },
     {
         .arch = QD_ARCH_GLM,
@@ -181,7 +184,8 @@ static const qd_model_family k_families[] = {
         .architecture = "Glm4MoeLiteForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS |
+                        QD_CAP_INT8_PREFILL,
     },
     {
         .arch = QD_ARCH_GPT_OSS,
@@ -191,7 +195,8 @@ static const qd_model_family k_families[] = {
         .architecture = "GptOssForCausalLM",
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS |
+                        QD_CAP_INT8_PREFILL,
     },
     {
         .arch = QD_ARCH_MISTRAL4,
@@ -201,7 +206,8 @@ static const qd_model_family k_families[] = {
                 {"mistral4", QD_ABSENT, "Mistral4ForCausalLM"}),
         .engine = QD_ENGINE_DECODER,
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES | QD_CAP_SSD_EXPERTS |
+                        QD_CAP_INT8_PREFILL,
         .tokenizer_quirks = QD_TOK_TEKKEN,
     },
     {

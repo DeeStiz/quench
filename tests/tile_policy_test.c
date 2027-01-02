@@ -173,7 +173,20 @@ int main(void) {
   assert(qd_select_routes(QD_ALL_TILES ^ 2u, QD_ALL_TILES, 2, n, m) == (2u << QD_GROUPS));
   assert(qd_select_routes(QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES, s, m) == 0);
   assert(!qd_valid_routes(qd_select_routes(0, 0, 0, n, s)));
-  assert(!qd_valid_routes(1 | (1u << QD_GROUPS)));
+  // Setting both planes encodes layout-independent linear MPP (QD_ROUTE_LINEAR).
+  assert(qd_valid_routes(1 | (1u << QD_GROUPS)));
+  assert(qd_group_route(1 | (1u << QD_GROUPS), 0) == QD_ROUTE_LINEAR);
+  assert(!qd_wide_prefill_slow(QD_ALL_TILES | (QD_ALL_TILES << QD_GROUPS)));
   assert(qd_valid_routes(2 | (1u << QD_GROUPS)));
+  assert(!qd_valid_routes(1u << (2 * QD_GROUPS)));
+  // When native fails on a future GPU (e.g. Apple11 / M6), a faster layout-independent
+  // linear MPP fallback wins over both portable and 8x8 MMA.
+  double l[QD_GROUPS + 1] = {0.2, 0.2};
+  assert(qd_select_routes_with_linear(QD_ALL_TILES ^ 2u, QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES,
+                                      l, n, m) == qd_route_bits(1, QD_ROUTE_LINEAR));
+  assert(qd_select_routes_with_linear(QD_ALL_TILES ^ 1u, QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES,
+                                      l, n, s) == qd_route_bits(0, QD_ROUTE_LINEAR));
+  assert(qd_select_routes_with_linear(QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES, QD_ALL_TILES,
+                                      l, n, m) == 0);
   return 0;
 }

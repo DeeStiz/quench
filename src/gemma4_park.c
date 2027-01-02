@@ -362,10 +362,18 @@ uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed) {
   return k;
 }
 
+int gemma4_park_disk_key_mode(const char *model_dir, const char *library_path,
+                              int int8_prefill, uint32_t capacity,
+                              uint32_t chunk, uint8_t key[32]) {
+  return qp_model_namespace_hash("gemma4", int8_prefill ? "bf16-a8" : "bf16", 1,
+                                 model_dir, NULL, library_path, capacity, chunk,
+                                 key);
+}
+
 int gemma4_park_disk_key(const char *model_dir, const char *library_path,
                          uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
-  return qp_model_namespace_hash("gemma4", "bf16", 1, model_dir, NULL,
-                                 library_path, capacity, chunk, key);
+  return gemma4_park_disk_key_mode(model_dir, library_path, 0, capacity, chunk,
+                                   key);
 }
 
 int gemma4_park_disk_open(gemma4_park *p, const char *root, uint64_t budget,
