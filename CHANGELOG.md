@@ -2,9 +2,9 @@
 
 Changes in each release, newest first. The archives and their checksums are on the [releases page](https://github.com/DeeStiz/quench/releases).
 
-## Unreleased
+## 0.5.1
 
-Changes merged after the 0.5.0 archive was built.
+Changes merged since the 0.5.0 archive was built.
 
 - **Glimmer conversations on disk, as an option.** [`--save-conversations`](docs/server.md#save-whole-glimmer-conversations) writes a whole conversation to disk when it would leave memory, when the server switches models and when it stops. On a 48 GiB M5 Max, the first token of an 80,000-token one [came after a restart](docs/experiments.md#glimmer-conversations-on-disk) in 1.0 s instead of 131. It is off by default: **the files hold prompts, replies and tool results unencrypted, so make sure your disk is encrypted**, for example with FileVault.
 - **Less memory when a prompt comes back from disk.** A prompt read from `--park-dir` or a model's own prefix folder left [a second copy in macOS's file cache](docs/memory-planning.md#copied-weights-stay-out-of-the-file-cache). It no longer does.
