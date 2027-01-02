@@ -59,7 +59,7 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count, const uint
         continue;
       unsigned tile = 32 / p[4], first = runs[1 + g] & 0xffffffu;
       row = first * tile;
-      limit = (runs[1 + g] >> 24) * tile;
+      limit = ((runs[1 + g] >> 24) & 0xfu) * tile;
       expert = owner[first] - (wrong_expert && owner[first]);
     }
     for (unsigned r = row; r < row + limit; ++r) {

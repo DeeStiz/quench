@@ -263,6 +263,73 @@ kernel void nca_index_score_tiled(device const B *q, device const B *wt,
   uint r_base = r_tg + sg * 4u;
   if (r_base >= band_rows)
     return;
+#ifdef QD_MMA_TILES
+  uint2 at = uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+                   ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+  uint h = at.y & 3u;
+  uint r0 = r_base + (at.y >> 2), r1 = r_base + 2u + (at.y >> 2);
+  uint sr0 = min(r0, band_rows - 1u), sr1 = min(r1, band_rows - 1u);
+  uint gr0 = first_row + sr0, gr1 = first_row + sr1;
+  device const B *q0 = q + (ulong(gr0) * 4u + h) * NCA_DI + at.x;
+  device const B *q1 = q + (ulong(gr1) * 4u + h) * NCA_DI + at.x;
+
+  simdgroup_float8x8 s0[4], s1[4];
+#pragma clang loop unroll(full)
+  for (uint f = 0; f < 4u; ++f) {
+    s0[f] = simdgroup_float8x8(0.0f);
+    s1[f] = simdgroup_float8x8(0.0f);
+  }
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < NCA_DI; c += 8u) {
+    simdgroup_float8x8 qa0, qa1;
+    qa0.thread_elements()[0] = float(q0[c]);
+    qa0.thread_elements()[1] = float(q0[c + 1u]);
+    qa1.thread_elements()[0] = float(q1[c]);
+    qa1.thread_elements()[1] = float(q1[c + 1u]);
+    simdgroup_float8x8 kb[4];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 4u; ++f) {
+      kb[f].thread_elements()[0] = float(ktile[f * 8u + at.x][c + at.y]);
+      kb[f].thread_elements()[1] = float(ktile[f * 8u + at.x + 1u][c + at.y]);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 4u; ++f) {
+      simdgroup_multiply_accumulate(s0[f], qa0, kb[f], s0[f]);
+      simdgroup_multiply_accumulate(s1[f], qa1, kb[f], s1[f]);
+    }
+  }
+
+  float sc = as_type<float>(p[4]);
+  float w0 = float(wt[ulong(gr0) * p[5] + h]) * sc;
+  float w1 = float(wt[ulong(gr1) * p[5] + h]) * sc;
+  uint last0 = pos0 + gr0, last1 = pos0 + gr1;
+#pragma clang loop unroll(full)
+  for (uint f = 0; f < 4u; ++f) {
+#pragma clang loop unroll(full)
+    for (uint e = 0; e < 2u; ++e) {
+      float v0 = w0 * max(s0[f].thread_elements()[e], 0.0f);
+      float v1 = w1 * max(s1[f].thread_elements()[e], 0.0f);
+      v0 += simd_shuffle_xor(v0, 2u);
+      v0 += simd_shuffle_xor(v0, 4u);
+      v1 += simd_shuffle_xor(v1, 2u);
+      v1 += simd_shuffle_xor(v1, 4u);
+      if (h == 0u) {
+        uint col = f * 8u + at.x + e;
+        uint l = k_base + col;
+        if (l < L) {
+          float ks = kscale[col];
+          if (r0 < band_rows)
+            scores[ulong(r0) * L + l] =
+                l <= last0 ? (v0 * ks + 0.0f) : -INFINITY;
+          if (r1 < band_rows)
+            scores[ulong(r1) * L + l] =
+                l <= last1 ? (v1 * ks + 0.0f) : -INFINITY;
+        }
+      }
+    }
+  }
+#else
   uint2 at = kv_patch(lane);
   uint h = at.y & 3u;
   uint r0 = r_base + (at.y >> 2), r1 = r_base + 2u + (at.y >> 2);
@@ -320,6 +387,7 @@ kernel void nca_index_score_tiled(device const B *q, device const B *wt,
       }
     }
   }
+#endif
 }
 
 // ---- Top-k selection ------------------------------------------------------------

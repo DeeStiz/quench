@@ -1,7 +1,8 @@
 #ifndef QUENCH_EXPERT_RUNS_H
 #define QUENCH_EXPERT_RUNS_H
 // One 256-thread group computes the tile and run bases in expert order.
-// Each entry packs a first tile and the number of tiles in a <=64-row run.
+// Each entry packs: bits 0..23 first tile, bits 24..27 tiles in this <=64-row
+// run (1..8), bits 28..29 trailing empty 8-row blocks in the run (0..3).
 template <uint TILE_ROWS>
 inline uint build_expert_runs(uint rows,
                               device uint *owner, device uint *total,
@@ -35,8 +36,12 @@ inline uint build_expert_runs(uint rows,
   used += offsets[e / 32].y;
   for (uint j = 0; j < tiles; ++j)
     owner[first + j] = e;
-  for (uint j = 0; j < tiles; j += per_run)
-    runs[++used] = (first + j) | min(per_run, tiles - j) << 24;
+  for (uint j = 0; j < tiles; j += per_run) {
+    uint ntiles = min(per_run, tiles - j);
+    uint run_rows = min(ntiles * TILE_ROWS, rows - j * TILE_ROWS);
+    uint trim8 = (ntiles * TILE_ROWS - run_rows) >> 3;
+    runs[++used] = (first + j) | (ntiles << 24) | (trim8 << 28);
+  }
   return first * TILE_ROWS;
 }
 

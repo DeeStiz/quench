@@ -31,6 +31,14 @@ using namespace mpp::tensor_ops;
 #include "step_products.h"
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 ncm_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+#endif
 
 #define NCM_P constant uint *p [[buffer(15)]]
 #define NCM_GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -629,13 +637,17 @@ kernel void ncm_plan(device const uint *ids, device uint *pos, device uint *runs
   uint first[2] = {toff + tpre, toff + tpre + t0};
   uint run[2] = {roff + rpre, roff + rpre + r0};
   uint tiles[2] = {t0, t1};
+  uint counts_h[2] = {c0, c1};
   for (uint h = 0; h < 2u; ++h) {
     uint e = e0 + h;
     if (e >= E)
       continue;
     for (uint j = 0; j < tiles[h]; j += NCM_RUN_TILES) {
       uint r = run[h] + j / NCM_RUN_TILES;
-      runs[1u + 2u * r] = (first[h] + j) | (min(NCM_RUN_TILES, tiles[h] - j) << 24);
+      uint ntiles = min(NCM_RUN_TILES, tiles[h] - j);
+      uint run_rows = min(ntiles * NCM_TILE_ROWS, counts_h[h] - j * NCM_TILE_ROWS);
+      uint trim8 = (ntiles * NCM_TILE_ROWS - run_rows) >> 3;
+      runs[1u + 2u * r] = (first[h] + j) | (ntiles << 24) | (trim8 << 28);
       runs[2u + 2u * r] = e;
     }
     base[e] = first[h] * NCM_TILE_ROWS;
@@ -664,6 +676,7 @@ kernel void ncm_pack(device const B *x, device const uint *pos, device B *packed
 // into a double-buffered threadgroup tile as bf16(fma(code, scale, bias)).
 constant uint NCM_STRIDE = 72, NCM_TILE = 64 * NCM_STRIDE;
 
+#ifndef QD_MMA_TILES
 static inline uint2 ncm_fragment(uint lane) {
   uint quad = lane >> 2;
   return uint2(((quad & 2) | (lane & 1)) * 4, (quad & 4) | ((lane >> 1) & 3));
@@ -692,6 +705,7 @@ static inline void ncm_mac(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
     c1[i] = acc[8 + i];
   }
 }
+#endif
 
 // One output channel's weights, fetched and decoded 32 at a time. Rows start
 // on a word and 32 codes fill whole words.
@@ -749,6 +763,113 @@ struct ncm_mxfp4_row {
 // x [rows, k] BF16 (rows of the run from row on, limit of them valid in
 // 16-row tiles) times 64 rows of W, each thread decoding half of the channel
 // source points at. A map gathers token rows for a shared expert plan.
+#ifdef QD_MMA_TILES
+// Direct 8x8 MMA for M1-M4: all 4 SIMD groups stay active even on 1..8 row
+// runs (each SG takes 16 output channels across nblocks = ceil(real_limit/8)
+// 8-row blocks, skipping trailing padding marked by trim8).
+template <typename Row>
+static inline void ncm_mm_accumulate_mma(device const B *x, thread Row &source,
+                                         uint k, uint row, uint real_limit,
+                                         threadgroup B *weights, uint sg,
+                                         uint lane,
+                                         thread simdgroup_float8x8 (&acc)[8][2],
+                                         device const uint *map = nullptr) {
+  uint index = sg * 32u + lane, channel = index >> 1, shift = (index & 1u) * 32u;
+#define FETCH(first) source.fetch((first) + shift);
+#define STORE(tile)                                                            \
+  {                                                                            \
+    B v[32];                                                                   \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint i = 0; i < 32u; ++i)                                             \
+      v[i] = source.value(i);                                                  \
+    threadgroup B *dst =                                                       \
+        weights + (tile) * NCM_TILE + channel * NCM_STRIDE + shift;            \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint i = 0; i < 32u; i += 8u)                                         \
+      *(threadgroup B8 *)(dst + i) = *(thread B8 *)(v + i);                    \
+  }
+
+  uint2 at = ncm_block_coord(lane);
+  uint nblocks = (real_limit + 7u) >> 3;
+  ulong xrow[8];
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < 8u; ++b) {
+    acc[b][0] = acc[b][1] = simdgroup_float8x8(0.0f);
+    if (b < nblocks) {
+      uint ir = row + b * 8u + at.y;
+      xrow[b] = ulong(map ? map[ir] : ir) * k + at.x;
+    } else {
+      xrow[b] = 0ul;
+    }
+  }
+  FETCH(0)
+  STORE(0)
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint first = 0, step = 0; first < k; first += 64u, ++step) {
+    bool more = first + 64u < k;
+    if (more)
+      FETCH(first + 64u)
+    threadgroup const B *tile =
+        weights + (step & 1u) * NCM_TILE + (sg * 16u + at.x) * NCM_STRIDE + at.y;
+#pragma clang loop unroll(full)
+    for (uint s = 0; s < 8u; ++s) {
+      uint ks = s * 8u;
+      threadgroup const B *p0 = tile + ks;
+      threadgroup const B *p1 = p0 + 8u * NCM_STRIDE;
+      simdgroup_float8x8 w0, w1;
+      w0.thread_elements()[0] = float(p0[0]);
+      w0.thread_elements()[1] = float(p0[NCM_STRIDE]);
+      w1.thread_elements()[0] = float(p1[0]);
+      w1.thread_elements()[1] = float(p1[NCM_STRIDE]);
+#define NCM_STEP_B(B_IDX)                                                      \
+  if ((B_IDX) < nblocks) {                                                     \
+    simdgroup_float8x8 a;                                                      \
+    device const B *xp = x + xrow[B_IDX] + first + ks;                         \
+    a.thread_elements()[0] = float(xp[0]);                                     \
+    a.thread_elements()[1] = float(xp[1]);                                     \
+    simdgroup_barrier(mem_flags::mem_none);                                    \
+    simdgroup_multiply_accumulate(acc[B_IDX][0], a, w0, acc[B_IDX][0]);        \
+    simdgroup_multiply_accumulate(acc[B_IDX][1], a, w1, acc[B_IDX][1]);        \
+  }
+      NCM_STEP_B(0u) NCM_STEP_B(1u) NCM_STEP_B(2u) NCM_STEP_B(3u)
+      NCM_STEP_B(4u) NCM_STEP_B(5u) NCM_STEP_B(6u) NCM_STEP_B(7u)
+#undef NCM_STEP_B
+    }
+    if (more)
+      STORE((step + 1u) & 1u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#undef FETCH
+#undef STORE
+}
+
+static inline void ncm_mm_store_mma(device void *out,
+                                    thread const simdgroup_float8x8 (&acc)[8][2],
+                                    uint n, uint row, uint col, uint real_limit,
+                                    uint down, float clamp_c, uint sg, uint lane) {
+  uint2 at = ncm_block_coord(lane);
+  uint nblocks = (real_limit + 7u) >> 3;
+  uint c0 = col + sg * 16u + at.x;
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < 8u; ++b) {
+    if (b >= nblocks)
+      break;
+    ulong base = ulong(row + b * 8u + at.y) * n + c0;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 2u; ++j) {
+#pragma clang loop unroll(full)
+      for (uint e = 0; e < 2u; ++e) {
+        ulong index = base + j * 8u + e;
+        float v = acc[b][j].thread_elements()[e];
+        if (down)
+          ((device float *)out)[index] = v;
+        else
+          ((device B *)out)[index] = B(ncm_clamped_relu2(v, clamp_c));
+      }
+    }
+  }
+}
+#else
 template <typename Row>
 static inline void ncm_mm_accumulate(device const B *x, thread Row &source, uint k,
                                      uint row, uint limit, threadgroup B *weights,
@@ -862,6 +983,7 @@ static inline void ncm_mm_store(device void *out, thread const F8 (&acc)[4], uin
           ((device B *)out)[index] = B(ncm_clamped_relu2(v, clamp_c));
       }
 }
+#endif
 
 // out = x . W_e^T over run g.y's rows, W_e the run's expert's up (down = 0:
 // act(...) to BF16) or down matrix (down = 1: F32). x and out hold packed rows.
@@ -876,11 +998,31 @@ kernel void ncm_expert_mm(device const B *x, device const uint *runs,
     return;
   uint run = runs[1u + 2u * g.y];
   device const uint *rec = table + runs[2u + 2u * g.y] * NCM_RECORD;
-  uint row = (run & 0xffffffu) * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint row = (run & 0xffffffu) * NCM_TILE_ROWS;
+  uint limit = ((run >> 24) & 0xfu) * NCM_TILE_ROWS;
   uint col = g.x * 64u;
   uint code_off = rec[down ? 3 : 1], sb_off = rec[down ? 4 : 2];
   uint channel = col + sg * 16 + lane / 2;
   threadgroup B weights[2 * NCM_TILE];
+#ifdef QD_MMA_TILES
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
+  simdgroup_float8x8 acc[8][2];
+#define PACKED(BITS)                                                           \
+  case BITS: {                                                                 \
+    ncm_packed_row<BITS> source(codes, sb, code_off, sb_off, k, n, channel);   \
+    ncm_mm_accumulate_mma(x, source, k, row, real_limit, weights, sg, lane, acc); \
+    break;                                                                     \
+  }
+  switch (rec[0]) {
+    PACKED(2)
+    PACKED(3)
+    PACKED(4)
+  default: return;
+  }
+#undef PACKED
+  ncm_mm_store_mma(out, acc, n, row, col, real_limit, down, clamp_c, sg, lane);
+#else
   F8 acc[4];
 #define PACKED(BITS)                                                           \
   case BITS: {                                                                 \
@@ -897,6 +1039,7 @@ kernel void ncm_expert_mm(device const B *x, device const uint *runs,
 #undef PACKED
   if (sg * 16 < limit)
     ncm_mm_store(out, acc, n, row, col, down, clamp_c, sg, lane);
+#endif
 }
 
 // The same over MXFP4 experts [E, n, k].
@@ -908,14 +1051,23 @@ kernel void ncm_expert_mm_mxfp4(device const B *x, device const uint *runs,
   if (g.y >= runs[0])
     return;
   uint run = runs[1u + 2u * g.y], expert = runs[2u + 2u * g.y];
-  uint row = (run & 0xffffffu) * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint row = (run & 0xffffffu) * NCM_TILE_ROWS;
+  uint limit = ((run >> 24) & 0xfu) * NCM_TILE_ROWS;
   uint col = g.x * 64u;
   threadgroup B weights[2 * NCM_TILE];
-  F8 acc[4];
   ncm_mxfp4_row source(codes, scales, expert, k, n, col + sg * 16 + lane / 2);
+#ifdef QD_MMA_TILES
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
+  simdgroup_float8x8 acc[8][2];
+  ncm_mm_accumulate_mma(x, source, k, row, real_limit, weights, sg, lane, acc);
+  ncm_mm_store_mma(out, acc, n, row, col, real_limit, down, as_type<float>(p[3]), sg, lane);
+#else
+  F8 acc[4];
   ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);
   if (sg * 16 < limit)
     ncm_mm_store(out, acc, n, row, col, down, as_type<float>(p[3]), sg, lane);
+#endif
 }
 
 // Shared expert plans use one word per run and a tile-to-expert table.
@@ -932,8 +1084,48 @@ static inline void expert_mxfp4_mm(device const B *x, device const uint *w, devi
   if (g.y >= runs[0])
     return;
   uint run = runs[1u + g.y], tile = run & 0xffffffu, expert = owner[tile];
-  uint row = tile * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint row = tile * NCM_TILE_ROWS, limit = ((run >> 24) & 0xfu) * NCM_TILE_ROWS;
   uint k = p[0], n = p[1], col = g.x * 64u, channel = col + sg * 16 + lane / 2;
+#ifdef QD_MMA_TILES
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
+  uint nblocks = (real_limit + 7u) >> 3;
+  uint2 at = ncm_block_coord(lane);
+  ulong first = ulong(expert) * n + col + sg * 16u + at.x;
+  simdgroup_float8x8 acc[8][2];
+  B gates[8][2][2];
+  ncm_mxfp4_row source(w, s, expert, k, n, channel);
+  ncm_mm_accumulate_mma(x, source, k, row, real_limit, weights, sg, lane, acc, map);
+  if constexpr (GLU) {
+#pragma clang loop unroll(full)
+    for (uint b = 0; b < 8u; ++b)
+      if (b < nblocks)
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 2u; ++j)
+#pragma clang loop unroll(full)
+          for (uint e = 0; e < 2u; ++e)
+            gates[b][j][e] = expert_bias(acc[b][j].thread_elements()[e], bias[first + j * 8u + e]);
+    ncm_mxfp4_row up(uw, us, expert, k, n, channel);
+    ncm_mm_accumulate_mma(x, up, k, row, real_limit, weights, sg, lane, acc, map);
+  }
+  uint c0 = col + sg * 16u + at.x;
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < 8u; ++b) {
+    if (b >= nblocks)
+      break;
+    ulong base = ulong(row + b * 8u + at.y) * n + c0;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 2u; ++j)
+#pragma clang loop unroll(full)
+      for (uint e = 0; e < 2u; ++e) {
+        uint offset = j * 8u + e;
+        B v = expert_bias(acc[b][j].thread_elements()[e], (GLU ? ub : bias)[first + offset]);
+        if constexpr (GLU)
+          v = expert_clamped_glu(gates[b][j][e], v);
+        out[base + offset] = v;
+      }
+  }
+#else
   uint2 at = ncm_fragment(lane);
   ulong first = ulong(expert) * n + col + at.x;
   F8 acc[4];
@@ -962,6 +1154,7 @@ static inline void expert_mxfp4_mm(device const B *x, device const uint *w, devi
         v = expert_clamped_glu(gates[j][i], v);
       out[base + (i / 4) * 8 * n + offset] = v;
     }
+#endif
 }
 
 kernel void expert_glu_mxfp4_mm(device const B *x, device const uint *gw, device const uchar *gs,
@@ -1003,15 +1196,24 @@ kernel void ncm_expert_mm_ggml(device const B *x, device const uint *runs,
   if (g.y >= runs[0])
     return;
   uint run = runs[1u + 2u * g.y], expert = runs[2u + 2u * g.y];
-  uint row = (run & 0xffffffu) * NCM_TILE_ROWS, limit = (run >> 24) * NCM_TILE_ROWS;
+  uint row = (run & 0xffffffu) * NCM_TILE_ROWS;
+  uint limit = ((run >> 24) & 0xfu) * NCM_TILE_ROWS;
   uint col = g.x * 64u;
   threadgroup B weights[2 * NCM_TILE];
-  F8 acc[4];
   codes = ncm_ggml_base(codes, p[5], expert);
   ncm_ggml_row source = {codes, (expert * n + col + sg * 16 + lane / 2) * k, p[4], {}, {}};
+#ifdef QD_MMA_TILES
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
+  simdgroup_float8x8 acc[8][2];
+  ncm_mm_accumulate_mma(x, source, k, row, real_limit, weights, sg, lane, acc);
+  ncm_mm_store_mma(out, acc, n, row, col, real_limit, down, as_type<float>(p[3]), sg, lane);
+#else
+  F8 acc[4];
   ncm_mm_accumulate(x, source, k, row, limit, weights, sg, lane, acc);
   if (sg * 16 < limit)
     ncm_mm_store(out, acc, n, row, col, down, as_type<float>(p[3]), sg, lane);
+#endif
 }
 
 // ---- Elementwise -----------------------------------------------------------------

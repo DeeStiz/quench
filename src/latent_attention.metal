@@ -16,6 +16,158 @@ constant float SCALE = 0.0625f; // 1 / sqrt(QUERY)
 // Below every score, and finite: fast::exp promises nothing for infinities.
 constant float LOWEST = -1e30f;
 
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 latent_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+
+// Direct 8x8 MMA causal latent prefill for M1-M4 (QD_MMA_TILES).
+// Processes 16 query rows in 8-row passes over 16-key tiles (2 x 8 keys).
+template <uint LAT_DIM, uint ROW_DIM>
+static inline void latent_prefill_mma(device const B *q, device const B *r,
+                                      device const B *cache, device B *out,
+                                      uint past, uint count, uint padded,
+                                      float scale_l2, uint head, uint first,
+                                      uint sg, uint lane,
+                                      threadgroup float (&shared)[2][4][32][4]) {
+  constexpr uint COLS8 = LAT_DIM / 32u; // 16 for 512, 8 for 256
+  uint2 at = latent_block_coord(lane);
+  uint col = sg * COLS8 * 8u;
+  uint turn = sg * 16u;
+  uint bank = 0u;
+
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    uint q_base = first + pass * 8u;
+    if (q_base >= count)
+      break;
+    uint row = q_base + at.y;
+    uint safe = min(row, count - 1u);
+    uint q_limit = past + min(q_base + 8u, count);
+    ulong vector = ulong(head) * padded + safe;
+
+    simdgroup_float8x8 qlat[COLS8], qrot[2], sum[COLS8];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < COLS8; ++i) {
+      device const B *qp = q + vector * LAT_DIM + col + i * 8u + at.x;
+      qlat[i].thread_elements()[0] = float(qp[0]);
+      qlat[i].thread_elements()[1] = float(qp[1]);
+      sum[i] = simdgroup_float8x8(0.0f);
+    }
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 2u; ++i) {
+      device const B *rp = r + vector * ROTARY + turn + i * 8u + at.x;
+      qrot[i].thread_elements()[0] = float(rp[0]);
+      qrot[i].thread_elements()[1] = float(rp[1]);
+    }
+
+    float peak = LOWEST, total = 0.0f;
+    for (uint t = 0u; t < q_limit; t += 16u, bank ^= 1u) {
+      ulong k0_a = ulong(min(t + at.x, q_limit - 1u)) * ROW_DIM;
+      ulong k0_b = ulong(min(t + at.x + 1u, q_limit - 1u)) * ROW_DIM;
+      ulong k1_a = ulong(min(t + 8u + at.x, q_limit - 1u)) * ROW_DIM;
+      ulong k1_b = ulong(min(t + 8u + at.x + 1u, q_limit - 1u)) * ROW_DIM;
+
+      simdgroup_float8x8 s0 = simdgroup_float8x8(0.0f);
+      simdgroup_float8x8 s1 = simdgroup_float8x8(0.0f);
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < COLS8; ++i) {
+        uint ch = col + i * 8u + at.y;
+        simdgroup_float8x8 kb0, kb1;
+        kb0.thread_elements()[0] = float(cache[k0_a + ch]);
+        kb0.thread_elements()[1] = float(cache[k0_b + ch]);
+        kb1.thread_elements()[0] = float(cache[k1_a + ch]);
+        kb1.thread_elements()[1] = float(cache[k1_b + ch]);
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_multiply_accumulate(s0, qlat[i], kb0, s0);
+        simdgroup_multiply_accumulate(s1, qlat[i], kb1, s1);
+      }
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 2u; ++i) {
+        uint ch = LAT_DIM + turn + i * 8u + at.y;
+        simdgroup_float8x8 kb0, kb1;
+        kb0.thread_elements()[0] = float(cache[k0_a + ch]);
+        kb0.thread_elements()[1] = float(cache[k0_b + ch]);
+        kb1.thread_elements()[0] = float(cache[k1_a + ch]);
+        kb1.thread_elements()[1] = float(cache[k1_b + ch]);
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_multiply_accumulate(s0, qrot[i], kb0, s0);
+        simdgroup_multiply_accumulate(s1, qrot[i], kb1, s1);
+      }
+
+      shared[bank][sg][lane][0] = s0.thread_elements()[0];
+      shared[bank][sg][lane][1] = s0.thread_elements()[1];
+      shared[bank][sg][lane][2] = s1.thread_elements()[0];
+      shared[bank][sg][lane][3] = s1.thread_elements()[1];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      float sc[4];
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        sc[j] = (shared[bank][0][lane][j] + shared[bank][1][lane][j]) +
+                (shared[bank][2][lane][j] + shared[bank][3][lane][j]);
+
+      bool seen[4];
+      float next = peak;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j) {
+        uint key_idx = t + (j >> 1) * 8u + at.x + (j & 1u);
+        seen[j] = key_idx <= past + safe;
+        sc[j] = seen[j] ? sc[j] * scale_l2 : LOWEST;
+        next = max(next, sc[j]);
+      }
+      next = max(next, simd_shuffle_xor(next, 1u));
+      next = max(next, simd_shuffle_xor(next, 8u));
+      float keep = fast::exp2(peak - next);
+      peak = next;
+
+      simdgroup_float8x8 p0, p1;
+      float w0 = seen[0] ? fast::exp2(sc[0] - peak) : 0.0f;
+      float w1 = seen[1] ? fast::exp2(sc[1] - peak) : 0.0f;
+      float w2 = seen[2] ? fast::exp2(sc[2] - peak) : 0.0f;
+      float w3 = seen[3] ? fast::exp2(sc[3] - peak) : 0.0f;
+      p0.thread_elements()[0] = w0;
+      p0.thread_elements()[1] = w1;
+      p1.thread_elements()[0] = w2;
+      p1.thread_elements()[1] = w3;
+      float sums = (w0 + w1) + (w2 + w3);
+      sums += simd_shuffle_xor(sums, 1u);
+      sums += simd_shuffle_xor(sums, 8u);
+      total = total * keep + sums;
+
+      ulong v0_off = ulong(min(t + at.y, q_limit - 1u)) * ROW_DIM;
+      ulong v1_off = ulong(min(t + 8u + at.y, q_limit - 1u)) * ROW_DIM;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < COLS8; ++i) {
+        sum[i].thread_elements()[0] *= keep;
+        sum[i].thread_elements()[1] *= keep;
+        uint ch = col + i * 8u + at.x;
+        simdgroup_float8x8 vb0, vb1;
+        vb0.thread_elements()[0] = float(cache[v0_off + ch]);
+        vb0.thread_elements()[1] = float(cache[v0_off + ch + 1u]);
+        vb1.thread_elements()[0] = float(cache[v1_off + ch]);
+        vb1.thread_elements()[1] = float(cache[v1_off + ch + 1u]);
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_multiply_accumulate(sum[i], p0, vb0, sum[i]);
+        simdgroup_multiply_accumulate(sum[i], p1, vb1, sum[i]);
+      }
+    }
+
+    if (row < count) {
+      float inv = 1.0f / total;
+      device B *dst = out + vector * LAT_DIM + col + at.x;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < COLS8; ++i) {
+        dst[i * 8u] = B(sum[i].thread_elements()[0] * inv);
+        dst[i * 8u + 1u] = B(sum[i].thread_elements()[1] * inv);
+      }
+    }
+  }
+}
+#endif
+
 // (x, y) turned by the angle of a pair at a position.
 static inline float2 latent_turn(float2 v, float angle) {
   float s = sin(angle), c = cos(angle);
@@ -267,6 +419,45 @@ kernel void latent_expand(device const B *cache, device const B *embed, device c
   }
   bool value = run >= PLAIN / 32u;
   uint N = value ? VALUE : PLAIN, col = (value ? run - PLAIN / 32u : run) * 32u;
+#ifdef QD_MMA_TILES
+  uint2 at = latent_block_coord(lane);
+  device const B *w = (value ? unembed : embed) + head * LATENT * N + col + at.x;
+  device B *out = (value ? v : k) + bank * 256u + col + at.x;
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    uint row = first + pass * 8u + at.y;
+    if (first + pass * 8u >= keys)
+      break;
+    device const B *xp = cache + ulong(min(row, keys - 1u)) * ROW + at.x;
+    simdgroup_float8x8 sum[4];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c)
+      sum[c] = simdgroup_float8x8(0.0f);
+    for (uint j = 0u; j < LATENT; j += 8u) {
+      simdgroup_float8x8 lhs;
+      lhs.thread_elements()[0] = float(xp[j]);
+      lhs.thread_elements()[1] = float(xp[j + 1u]);
+      device const B *wp = w + ulong(j + at.y) * N;
+      simdgroup_float8x8 rhs[4];
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        rhs[c].thread_elements()[0] = float(wp[c * 8u]);
+        rhs[c].thread_elements()[1] = float(wp[c * 8u + 1u]);
+      }
+      simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c)
+        simdgroup_multiply_accumulate(sum[c], lhs, rhs[c], sum[c]);
+    }
+    if (row < keys) {
+      device B *dst = out + ulong(row) * 256u;
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4u; ++c) {
+        dst[c * 8u] = B(sum[c].thread_elements()[0]);
+        dst[c * 8u + 1u] = B(sum[c].thread_elements()[1]);
+      }
+    }
+  }
+#else
   uint2 at = kv_patch(lane);
   uint2 row = first + at.y + uint2(0u, 8u);
   ulong2 from = ulong2(min(row, uint2(keys - 1u))) * ROW + at.x;
@@ -288,6 +479,7 @@ kernel void latent_expand(device const B *cache, device const B *embed, device c
       for (uint j = 0; j < 4u; ++j)
         out[ulong(row[h]) * 256u + i * 16u + j] = B(sum[i][4u * h + j]);
   }
+#endif
 }
 
 // Causal attention of a short prompt chunk on the 16x32x16 matrix steps of
@@ -298,6 +490,12 @@ kernel void latent_expand(device const B *cache, device const B *embed, device c
 // p: past, rows, padded rows. Grid (heads, (rows + 15) / 16, 1), width 128.
 kernel void latent_prefill(device const B *q, device const B *r, device const B *cache,
                            device B *out, LATENT_P, LATENT_GROUP, LATENT_SG, LATENT_LANE) {
+#ifdef QD_MMA_TILES
+  threadgroup float shared[2][4][32][4];
+  latent_prefill_mma<LATENT, ROW>(q, r, cache, out, p[0], p[1], p[2],
+                                  SCALE * KV_LOG2E, g.x, g.y * 16u, sg, lane,
+                                  shared);
+#else
   constexpr uint COLUMNS = 8; // runs of 16 latent channels in a SIMD group
   threadgroup F8 shared[2][4][32][2];
   uint past = p[0], count = p[1], first = g.y * 16u;
@@ -385,6 +583,7 @@ kernel void latent_prefill(device const B *q, device const B *r, device const B 
       for (uint j = 0; j < 4u; ++j)
         out[vector[h] * LATENT + col + i * 16u + j] = B(sum[i][4u * h + j] * inv);
   }
+#endif
 }
 
 // [heads, padded rows, 256] back to [rows, heads, 256].
@@ -472,6 +671,50 @@ kernel void latent_bank_bf16(device const B *x, device const B *w, device B *y, 
                              LATENT_GROUP, LATENT_SG, LATENT_LANE) {
   uint K = p[0], N = p[1], padded = p[2];
   uint head = g.z, row0 = g.y * 16u, col0 = g.x * 64u + sg * 32u;
+#ifdef QD_MMA_TILES
+  uint2 at = latent_block_coord(lane);
+  device const B *wh = w + (ulong(head) * N + col0 + at.y) * K + at.x * 2u;
+  device const B *xh = x + (ulong(head) * padded + row0 + at.x) * K + at.y * 2u;
+  simdgroup_float8x8 sum[4][2];
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < 4u; ++c) {
+    sum[c][0] = simdgroup_float8x8(0.0f);
+    sum[c][1] = simdgroup_float8x8(0.0f);
+  }
+  for (uint k = 0; k < K; k += 16u) {
+    device const B *xr00 = xh + k, *xr01 = xr00 + K;
+    device const B *xr10 = xr00 + 8ul * K, *xr11 = xr10 + K;
+    simdgroup_float8x8 rhs[2][2];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 2u; ++j) {
+      rhs[0][j].thread_elements()[0] = float(xr00[j]);
+      rhs[0][j].thread_elements()[1] = float(xr01[j]);
+      rhs[1][j].thread_elements()[0] = float(xr10[j]);
+      rhs[1][j].thread_elements()[1] = float(xr11[j]);
+    }
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      B4 wv = *(device const B4 *)(wh + ulong(c * 8u) * K + k);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 2u; ++j) {
+        simdgroup_float8x8 lhs;
+        lhs.thread_elements()[0] = float(wv[j]);
+        lhs.thread_elements()[1] = float(wv[2u + j]);
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_multiply_accumulate(sum[c][0], lhs, rhs[0][j], sum[c][0]);
+        simdgroup_multiply_accumulate(sum[c][1], lhs, rhs[1][j], sum[c][1]);
+      }
+    }
+  }
+  device B *out = y + (ulong(head) * padded + row0 + at.x) * N + col0 + at.y;
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < 4u; ++c) {
+    out[c * 8u] = B(sum[c][0].thread_elements()[0]);
+    out[ulong(N) + c * 8u] = B(sum[c][0].thread_elements()[1]);
+    out[8ul * N + c * 8u] = B(sum[c][1].thread_elements()[0]);
+    out[9ul * N + c * 8u] = B(sum[c][1].thread_elements()[1]);
+  }
+#else
   uint2 at = kv_patch(lane);
   device const B *xh = x + (ulong(head) * padded + row0 + at.y) * K;
   device const B *wh = w + (ulong(head) * N + col0 + at.y) * K;
@@ -492,6 +735,7 @@ kernel void latent_bank_bf16(device const B *x, device const B *w, device B *y, 
       dst[16u + j] = B(c1[4u * h + j]);
     }
   }
+#endif
 }
 
 // Decode attention for 256-latent cache: 4 heads per SIMD group, 8 latent + 2 rotary per lane.
@@ -594,6 +838,12 @@ kernel void latent_merge_256(device const float *records, device B *out, LATENT_
 // p: past, rows, padded, scale_bits. Grid (heads, (rows + 15) / 16, 1), width 128.
 kernel void latent_prefill_256(device const B *q, device const B *r, device const B *cache,
                                device B *out, LATENT_P, LATENT_GROUP, LATENT_SG, LATENT_LANE) {
+#ifdef QD_MMA_TILES
+  threadgroup float shared[2][4][32][4];
+  latent_prefill_mma<LATENT256, ROW320>(q, r, cache, out, p[0], p[1], p[2],
+                                        as_type<float>(p[3]) * KV_LOG2E, g.x,
+                                        g.y * 16u, sg, lane, shared);
+#else
   constexpr uint COLUMNS = 4; // 4 x 16 = 64 latent channels per SIMD group (256 total)
   threadgroup F8 shared[2][4][32][2];
   uint past = p[0], count = p[1], first = g.y * 16u;
@@ -679,6 +929,7 @@ kernel void latent_prefill_256(device const B *q, device const B *r, device cons
       for (uint j = 0; j < 4u; ++j)
         out[vector[h] * LATENT256 + col + i * 16u + j] = B(sum[i][4u * h + j] * inv);
   }
+#endif
 }
 
 // [heads, padded rows, 128] back to [rows, heads, 128].

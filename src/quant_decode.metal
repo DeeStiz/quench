@@ -21,6 +21,14 @@ using namespace mpp::tensor_ops;
 
 #include "file_affine.h"
 #include "nvfp4.h"
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 qd_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+#endif
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -263,11 +271,14 @@ QUANT_Q4_SMALL(1) QUANT_Q4_SMALL(2) QUANT_Q4_SMALL(3) QUANT_Q4_SMALL(4)
 QUANT_Q4_SMALL(5) QUANT_Q4_SMALL(6) QUANT_Q4_SMALL(7) QUANT_Q4_SMALL(8)
 #undef QUANT_Q4_SMALL
 
+#ifndef QD_MMA_TILES
 // Exact BF16 lookup for Q4 integer codes 0..15 (avoids int->float->bfloat casts).
 static constant B Q4_NIB_BF16[16] = {
     B(0.0f),  B(1.0f),  B(2.0f),  B(3.0f),  B(4.0f),  B(5.0f),  B(6.0f),  B(7.0f),
     B(8.0f),  B(9.0f),  B(10.0f), B(11.0f), B(12.0f), B(13.0f), B(14.0f), B(15.0f),
 };
+constant uint QD_NAX_STRIDE = 68u;
+#endif
 
 // ---- 2. Coalesced 4-SG Exact-Code M5 Max NAX 16x32x16 Q4 GEMM (R=1..8) -----
 // 128 threads cooperatively load 32 output rows x 64 nibbles (1 affine group)
@@ -278,7 +289,6 @@ static constant B Q4_NIB_BF16[16] = {
 // FP32 reduction across R=1..8 -> bit-exact greedy parity when shared!
 // p: k (%64==0), n, rows (1..8), out_softcap_bits (0=none).
 // Grid: ((n + 31) / 32, 1, 1), width 128 (4 SGs).
-constant uint QD_NAX_STRIDE = 68u;
 
 kernel void quant_affine_q4_nax(device const B *x,
                                 device const FileWord *codes,
@@ -290,8 +300,53 @@ kernel void quant_affine_q4_nax(device const B *x,
   uint k = p[0], n = p[1], rows = min(p[2], 8u);
   float cap = as_type<float>(p[3]);
   uint col = g.x * 32u;
-  if (col >= n)
+  if (col >= n || !rows)
     return;
+#ifdef QD_MMA_TILES
+  (void)tid;
+  uint2 at = qd_block_coord(lane);
+  uint c = col + sg * 8u + at.y;
+  uint wrow = min(c, n - 1u);
+  uint ngroups = k >> 6;
+  ulong wbase = (ulong(wrow) * k + ulong(at.x) * 8u) >> 3;
+  ulong sbase = ulong(wrow) * ngroups;
+  device const B *xr0 = x + ulong(min(at.x, rows - 1u)) * k + at.y * 8u;
+  device const B *xr1 = x + ulong(min(at.x + 1u, rows - 1u)) * k + at.y * 8u;
+
+  simdgroup_float8x8 sum = simdgroup_float8x8(0.f);
+  for (uint gr = 0; gr < ngroups; ++gr) {
+    uint k0 = gr << 6;
+    float s = float(scales[sbase + gr]), b = float(biases[sbase + gr]);
+    ulong wi = wbase + (ulong(k0) >> 3);
+    uint w0 = uint(codes[wi]), w1 = uint(codes[wi + 1u]);
+    bfloat4 x00 = *(device const bfloat4 *)(xr0 + k0);
+    bfloat4 x01 = *(device const bfloat4 *)(xr0 + k0 + 4u);
+    bfloat4 x10 = *(device const bfloat4 *)(xr1 + k0);
+    bfloat4 x11 = *(device const bfloat4 *)(xr1 + k0 + 4u);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      simdgroup_float8x8 w, right;
+      w.thread_elements()[0] = fma(float((w0 >> (j * 4u)) & 15u), s, b);
+      w.thread_elements()[1] = fma(float((w1 >> (j * 4u)) & 15u), s, b);
+      right.thread_elements()[0] = float(j < 4u ? x00[j] : x01[j - 4u]);
+      right.thread_elements()[1] = float(j < 4u ? x10[j] : x11[j - 4u]);
+      simdgroup_barrier(mem_flags::mem_none);
+      simdgroup_multiply_accumulate(sum, w, right, sum);
+    }
+  }
+  if (c < n) {
+    float v0 = sum.thread_elements()[0], v1 = sum.thread_elements()[1];
+    if (cap > 0.0f) {
+      float inv_cap = 1.0f / cap;
+      v0 = qd_tanh(v0 * inv_cap) * cap;
+      v1 = qd_tanh(v1 * inv_cap) * cap;
+    }
+    if (at.x < rows)
+      out[ulong(at.x) * n + c] = B(v0);
+    if (at.x + 1u < rows)
+      out[ulong(at.x + 1u) * n + c] = B(v1);
+  }
+#else
   uint ngroups = k >> 6;
   uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
   uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
@@ -425,6 +480,7 @@ kernel void quant_affine_q4_nax(device const B *x,
         orow[c1] = B(v[4u + j]);
     }
   }
+#endif
 }
 
 // ---- 3. Shared NVFP4 (g=16, FP4 E2M1 + FP8 E4M3FN + F32 s2) MoE Decode -----
@@ -1145,6 +1201,42 @@ kernel void quant_bf16_linear_nax(device const B *x, device const B *w,
   uint col = g.x * 32u;
   if (col >= N || !rows)
     return;
+#ifdef QD_MMA_TILES
+  (void)tid;
+  uint2 at = qd_block_coord(lane);
+  uint c = col + sg * 8u + at.y;
+  device const B *wr = w + ulong(min(c, N - 1u)) * K + at.x * 8u;
+  device const B *xr0 = x + ulong(min(at.x, rows - 1u)) * K + at.y * 8u;
+  device const B *xr1 = x + ulong(min(at.x + 1u, rows - 1u)) * K + at.y * 8u;
+
+  simdgroup_float8x8 sum = simdgroup_float8x8(0.f);
+  for (uint kbase = 0; kbase < K; kbase += 64u) {
+    B4 w0 = *(device const B4 *)(wr + kbase);
+    B4 w1 = *(device const B4 *)(wr + kbase + 4u);
+    B4 w2 = *(device const B4 *)(wr + kbase + 8u);
+    B4 w3 = *(device const B4 *)(wr + kbase + 12u);
+    B4 x00 = *(device const B4 *)(xr0 + kbase);
+    B4 x01 = *(device const B4 *)(xr0 + kbase + 4u);
+    B4 x10 = *(device const B4 *)(xr1 + kbase);
+    B4 x11 = *(device const B4 *)(xr1 + kbase + 4u);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      simdgroup_float8x8 wm, right;
+      wm.thread_elements()[0] = float(j < 4u ? w0[j] : w1[j - 4u]);
+      wm.thread_elements()[1] = float(j < 4u ? w2[j] : w3[j - 4u]);
+      right.thread_elements()[0] = float(j < 4u ? x00[j] : x01[j - 4u]);
+      right.thread_elements()[1] = float(j < 4u ? x10[j] : x11[j - 4u]);
+      simdgroup_barrier(mem_flags::mem_none);
+      simdgroup_multiply_accumulate(sum, wm, right, sum);
+    }
+  }
+  if (c < N) {
+    if (at.x < rows)
+      y[ulong(at.x) * N + c] = B(sum.thread_elements()[0]);
+    if (at.x + 1u < rows)
+      y[ulong(at.x + 1u) * N + c] = B(sum.thread_elements()[1]);
+  }
+#else
   uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
   uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
 
@@ -1232,6 +1324,7 @@ kernel void quant_bf16_linear_nax(device const B *x, device const B *w,
         orow[c1] = B(v[4u + j]);
     }
   }
+#endif
 }
 
 // 8-byte (B4) aligned coalesced 4-SG M5 Max NAX 16x32x16 BF16 SwiGLU (M <= 8):
@@ -1245,6 +1338,54 @@ kernel void quant_bf16_glu_nax(device const B *x, device const B *wg,
   uint col = g.x * 32u;
   if (col >= N || !rows)
     return;
+#ifdef QD_MMA_TILES
+  (void)tid;
+  uint2 at = qd_block_coord(lane);
+  uint c = col + sg * 8u + at.y;
+  ulong woff = ulong(min(c, N - 1u)) * K + at.x * 8u;
+  device const B *wgr = wg + woff;
+  device const B *wur = wu + woff;
+  device const B *xr0 = x + ulong(min(at.x, rows - 1u)) * K + at.y * 8u;
+  device const B *xr1 = x + ulong(min(at.x + 1u, rows - 1u)) * K + at.y * 8u;
+
+  simdgroup_float8x8 ga = simdgroup_float8x8(0.f);
+  simdgroup_float8x8 ua = simdgroup_float8x8(0.f);
+  for (uint kbase = 0; kbase < K; kbase += 64u) {
+    B4 g0 = *(device const B4 *)(wgr + kbase);
+    B4 g1 = *(device const B4 *)(wgr + kbase + 4u);
+    B4 g2 = *(device const B4 *)(wgr + kbase + 8u);
+    B4 g3 = *(device const B4 *)(wgr + kbase + 12u);
+    B4 u0 = *(device const B4 *)(wur + kbase);
+    B4 u1 = *(device const B4 *)(wur + kbase + 4u);
+    B4 u2 = *(device const B4 *)(wur + kbase + 8u);
+    B4 u3 = *(device const B4 *)(wur + kbase + 12u);
+    B4 x00 = *(device const B4 *)(xr0 + kbase);
+    B4 x01 = *(device const B4 *)(xr0 + kbase + 4u);
+    B4 x10 = *(device const B4 *)(xr1 + kbase);
+    B4 x11 = *(device const B4 *)(xr1 + kbase + 4u);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      simdgroup_float8x8 gm, um, right;
+      gm.thread_elements()[0] = float(j < 4u ? g0[j] : g1[j - 4u]);
+      gm.thread_elements()[1] = float(j < 4u ? g2[j] : g3[j - 4u]);
+      um.thread_elements()[0] = float(j < 4u ? u0[j] : u1[j - 4u]);
+      um.thread_elements()[1] = float(j < 4u ? u2[j] : u3[j - 4u]);
+      right.thread_elements()[0] = float(j < 4u ? x00[j] : x01[j - 4u]);
+      right.thread_elements()[1] = float(j < 4u ? x10[j] : x11[j - 4u]);
+      simdgroup_barrier(mem_flags::mem_none);
+      simdgroup_multiply_accumulate(ga, gm, right, ga);
+      simdgroup_multiply_accumulate(ua, um, right, ua);
+    }
+  }
+  if (c < N) {
+    float gv0 = ga.thread_elements()[0], uv0 = ua.thread_elements()[0];
+    float gv1 = ga.thread_elements()[1], uv1 = ua.thread_elements()[1];
+    if (at.x < rows)
+      y[ulong(at.x) * N + c] = B((gv0 * qd_sigmoid(gv0)) * uv0);
+    if (at.x + 1u < rows)
+      y[ulong(at.x + 1u) * N + c] = B((gv1 * qd_sigmoid(gv1)) * uv1);
+  }
+#else
   uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
   uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
 
@@ -1351,4 +1492,5 @@ kernel void quant_bf16_glu_nax(device const B *x, device const B *wg,
         orow[c1] = B((gv[4u + j] * qd_sigmoid(gv[4u + j])) * uv[4u + j]);
     }
   }
+#endif
 }

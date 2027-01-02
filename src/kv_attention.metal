@@ -15,6 +15,9 @@
 #include "nvfp4.h"
 #include "kv_q8.h"
 #include "kv_tiles.h"
+#ifdef QD_MMA_TILES
+#include "matrix_blocks.h"
+#endif
 
 constant uint KV_FMT_BF16 = 0u;
 constant uint KV_FMT_Q4 = 1u;
@@ -171,8 +174,193 @@ inline void kv_flash_prefill_d128_impl(
   uint head = g.x;
   uint gqa = n_heads / n_kv;
   uint kv_h = head / gqa;
-  uint2 at = kv_patch(lane);
   uint q_blk_start = g.y * 64u;
+  ulong k_stride_b = K_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
+                                        : (K_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
+  ulong v_stride_b = V_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
+                                        : (V_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
+  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * k_stride_b;
+  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * v_stride_b;
+
+#ifdef QD_MMA_TILES
+  uint2 at = block_coord(lane);
+  for (uint sub = 0; sub < 2u; ++sub) {
+    uint sub_start = q_blk_start + sub * 32u;
+    if (sub_start >= count)
+      break;
+    uint sub_end = min(count, sub_start + 32u);
+    uint q_row = sub_start + sg * 8u + at.y;
+    uint safe_row = min(q_row, count - 1u);
+    ulong q_off = (ulong(safe_row) * n_heads + head) * 128u;
+
+    B4 r_reg[4];
+    if (HAS_REL) {
+      device const B4 *rp = (device const B4 *)(r + (ulong(safe_row) * n_heads + head) * 16u);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        r_reg[j] = rp[j];
+    }
+
+    simdgroup_float8x8 acc[16];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 16u; ++c)
+      acc[c] = simdgroup_float8x8(0.0f);
+
+    float largest = -INFINITY, denom = 0.0f;
+    if (HAS_SINK && q_row < count) {
+      largest = float(sinks[ulong(q_row) * n_heads + head]) * KV_LOG2E;
+      denom = 1.0f;
+    }
+
+    uint q_min_pos = past + sub_start;
+    uint q_max_pos = past + sub_end - 1u;
+    uint k_start = (window > 0u && q_min_pos + 1u > window) ? (q_min_pos + 1u - window) : 0u;
+    uint k_limit = q_max_pos + 1u;
+
+    for (uint first = k_start; first < k_limit; first += 32u) {
+      kv_stage_tile32_d128<K_FMT>(k_head, cap, window, first, k_limit, tid, tg_kv);
+
+      uint k_last = min(first + 31u, k_limit - 1u);
+      uint d_lo = (q_min_pos > k_last) ? (q_min_pos - k_last) : 0u;
+      bool has_rel_tile =
+          HAS_REL && (rel_ext > 0u) && (d_lo < rel_ext) && (q_max_pos >= first);
+      if (HAS_REL && has_rel_tile) {
+        uint d_hi = min(rel_ext - 1u, q_max_pos - first);
+        uint d_cnt = d_hi - d_lo + 1u;
+        uint dim = tid >> 3;
+        uint lane8 = tid & 7u;
+        for (uint off = lane8; off < d_cnt; off += 8u)
+          tg_rel[off][dim] = rel_proj[ulong(dim) * rel_ext + (d_lo + off)];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      simdgroup_float8x8 score[4];
+#pragma clang loop unroll(full)
+      for (uint kb = 0; kb < 4u; ++kb)
+        score[kb] = simdgroup_float8x8(0.0f);
+
+      for (uint c = 0; c < 128u; c += 32u) {
+        auto qv = *(device const vec<B, 8> *)(q + q_off + c + at.x * 4u);
+#pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 4u; ++kb) {
+          uint k0 = kb * 8u + at.x;
+          B4 ka = *(threadgroup const B4 *)(&tg_kv[k0][c + at.y * 4u]);
+          B4 kbv = *(threadgroup const B4 *)(&tg_kv[k0 + 1u][c + at.y * 4u]);
+#pragma clang loop unroll(full)
+          for (uint t = 0; t < 4u; ++t) {
+            simdgroup_float8x8 left = lane_block(float(qv[t]), float(qv[4u + t]));
+            simdgroup_float8x8 right = lane_block(float(ka[t]), float(kbv[t]));
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(score[kb], left, right, score[kb]);
+          }
+        }
+      }
+
+      float peak = largest;
+      uint q_pos = past + q_row;
+#pragma clang loop unroll(full)
+      for (uint kb = 0; kb < 4u; ++kb) {
+#pragma clang loop unroll(full)
+        for (uint e = 0; e < 2u; ++e) {
+          uint key = first + kb * 8u + at.x + e;
+          bool valid = (q_row < count) && (key <= q_pos) &&
+                       (window == 0u || (q_pos - key) < window);
+          float logit = -INFINITY;
+          if (valid) {
+            float sc = score[kb].thread_elements()[e] * scale;
+            if (HAS_REL && has_rel_tile) {
+              uint dist = q_pos - key;
+              if (dist < rel_ext) {
+                threadgroup const B4 *rp =
+                    (threadgroup const B4 *)(&tg_rel[dist - d_lo][0]);
+                float rdot = 0.0f;
+#pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j) {
+                  float4 rv = float4(r_reg[j]);
+                  float4 pv = float4(rp[j]);
+                  rdot = fma(rv.x, pv.x,
+                             fma(rv.y, pv.y, fma(rv.z, pv.z, fma(rv.w, pv.w, rdot))));
+                }
+                sc += rdot;
+              }
+            }
+            logit = sc * KV_LOG2E;
+          }
+          score[kb].thread_elements()[e] = logit;
+          peak = max(peak, logit);
+        }
+      }
+
+      peak = max(peak, simd_shuffle_xor(peak, 1));
+      peak = max(peak, simd_shuffle_xor(peak, 8));
+      float prev = isinf(peak) ? 1.0f : fast::exp2(largest - peak);
+      float mass = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint kb = 0; kb < 4u; ++kb) {
+#pragma clang loop unroll(full)
+        for (uint e = 0; e < 2u; ++e) {
+          float logit = score[kb].thread_elements()[e];
+          float w = logit == -INFINITY ? 0.0f : fast::exp2(logit - peak);
+          score[kb].thread_elements()[e] = w;
+          mass += w;
+        }
+      }
+      mass += simd_shuffle_xor(mass, 1);
+      mass += simd_shuffle_xor(mass, 8);
+      denom = denom * prev + mass;
+      largest = peak;
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      kv_stage_tile32_d128<V_FMT>(v_head, cap, window, first, k_limit, tid, tg_kv);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 16u; ++c)
+        acc[c] = lane_block(acc[c].thread_elements()[0] * prev,
+                            acc[c].thread_elements()[1] * prev);
+
+#pragma clang loop unroll(full)
+      for (uint kb = 0; kb < 4u; ++kb) {
+        uint k_row = kb * 8u + at.y;
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 16u; c += 4u) {
+          auto vv = *(threadgroup const vec<B, 8> *)(&tg_kv[k_row][c * 8u + at.x * 4u]);
+#pragma clang loop unroll(full)
+          for (uint t = 0; t < 4u; ++t) {
+            simdgroup_float8x8 right = lane_block(float(vv[t]), float(vv[4u + t]));
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(acc[c + t], score[kb], right, acc[c + t]);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (q_row < count) {
+      float inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
+      ulong base = (ulong(q_row) * n_heads + head) * 128u;
+#pragma clang loop unroll(full)
+      for (uint grp = 0; grp < 4u; ++grp) {
+#pragma clang loop unroll(full)
+        for (uint e = 0; e < 2u; ++e) {
+          uint col0 = grp * 32u + (at.x + e) * 4u;
+          float4 v = float4(acc[grp * 4u + 0u].thread_elements()[e],
+                            acc[grp * 4u + 1u].thread_elements()[e],
+                            acc[grp * 4u + 2u].thread_elements()[e],
+                            acc[grp * 4u + 3u].thread_elements()[e]) * inv;
+          if (HAS_GATE) {
+            B4 g4 = *(device const B4 *)(gate + base + col0);
+            v = float4(v.x * kv_sigmoid(float(g4.x)), v.y * kv_sigmoid(float(g4.y)),
+                       v.z * kv_sigmoid(float(g4.z)), v.w * kv_sigmoid(float(g4.w)));
+          }
+          *(device B4 *)(out + base + col0) = B4(v);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#else
+  uint2 at = kv_patch(lane);
   uint q_blk_end = min(count, q_blk_start + 64u);
   uint rows[2] = {q_blk_start + sg * 16u + at.y,
                   q_blk_start + sg * 16u + at.y + 8u};
@@ -216,13 +404,6 @@ inline void kv_flash_prefill_d128_impl(
       denom[1] = 1.0f;
     }
   }
-
-  ulong k_stride_b = K_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
-                                        : (K_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
-  ulong v_stride_b = V_FMT == KV_FMT_Q8 ? ulong(KV_Q8_ROW_BYTES_D128)
-                                        : (V_FMT == KV_FMT_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul);
-  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * k_stride_b;
-  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * v_stride_b;
 
   uint q_min_pos = past + q_blk_start;
   uint q_max_pos = past + q_blk_end - 1u;
@@ -358,6 +539,7 @@ inline void kv_flash_prefill_d128_impl(
       }
     }
   }
+#endif
 }
 
 #define KV_FLASH_PREFILL(NAME, K_FMT, V_FMT, HAS_REL, HAS_SINK, HAS_GATE)      \

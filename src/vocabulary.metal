@@ -265,10 +265,60 @@ kernel void vocab_project_q6_nax(device const bfloat *hidden, device const uchar
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
   device const FileWord *words = (device const FileWord *)weight;
+  uint first = group * 32;
+  device const bfloat *x = hidden + p[0] * 2048;
+#ifdef QD_MMA_TILES
+  // One row across 8 SIMD groups (4 tokens per SG, 8 lanes per token): avoids
+  // running a 16-row matrix tile with 15 zero rows.
+  uint owner = lane & 7u;
+  uint token = first + sg * 4u + (lane >> 3);
+  if (token >= p[1])
+    return;
+  device const FileWord *wbase = words + ulong(token) * 384u;
+  device const FileBF16 *sbase = scale + ulong(token) * 32u;
+  device const FileBF16 *bbase = bias + ulong(token) * 32u;
+  float acc = 0.f;
+  for (uint g = owner; g < 32u; g += 8u) {
+    float s = float(sbase[g]), b = float(bbase[g]);
+    device const FileWord *w32 = wbase + g * 12u;
+    float dot = 0.f, xsum = 0.f;
+#pragma clang loop unroll(full)
+    for (uint ch = 0; ch < 4u; ++ch) {
+      uint u0 = uint(w32[ch * 3u]), u1 = uint(w32[ch * 3u + 1u]),
+           u2 = uint(w32[ch * 3u + 2u]);
+      float4 q0 = float4(float(u0 & 63u), float((u0 >> 6) & 63u),
+                         float((u0 >> 12) & 63u), float((u0 >> 18) & 63u));
+      float4 q1 = float4(float((u0 >> 24) & 63u),
+                         float(((u0 >> 30) | (u1 << 2)) & 63u),
+                         float((u1 >> 4) & 63u), float((u1 >> 10) & 63u));
+      float4 q2 = float4(float((u1 >> 16) & 63u), float((u1 >> 22) & 63u),
+                         float(((u1 >> 28) | (u2 << 4)) & 63u),
+                         float((u2 >> 2) & 63u));
+      float4 q3 = float4(float((u2 >> 8) & 63u), float((u2 >> 14) & 63u),
+                         float((u2 >> 20) & 63u), float((u2 >> 26) & 63u));
+      uint k = g * 64u + ch * 16u;
+      float4 x0 = float4(*(device const bfloat4 *)(x + k));
+      float4 x1 = float4(*(device const bfloat4 *)(x + k + 4u));
+      float4 x2 = float4(*(device const bfloat4 *)(x + k + 8u));
+      float4 x3 = float4(*(device const bfloat4 *)(x + k + 12u));
+      xsum += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w)) +
+              ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+      dot = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, fma(q0.w, x0.w, dot))));
+      dot = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot))));
+      dot = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot))));
+      dot = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot))));
+    }
+    acc += fma(s, dot, b * xsum);
+  }
+  acc += simd_shuffle_down(acc, 4);
+  acc += simd_shuffle_down(acc, 2);
+  acc += simd_shuffle_down(acc, 1);
+  if (owner == 0u)
+    out[token] = bfloat(acc);
+#else
   uint quad = lane >> 2;
   uint cx = ((quad & 2) | (lane & 1)) * 4, fm = (quad & 4) | ((lane >> 1) & 3);
-  uint k_lane = 8 * cx, first = group * 32;
-  device const bfloat *x = hidden + p[0] * 2048;
+  uint k_lane = 8 * cx;
   constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
   QD_TILE(spec, 16, true) mma;
@@ -310,6 +360,7 @@ kernel void vocab_project_q6_nax(device const bfloat *hidden, device const uchar
       for (uint part = 0; part < 7; ++part) v += parts[part * 32 + column];
       if (first + column < p[1]) out[first + column] = bfloat(v);
     }
+#endif
 }
 
 // One row of the Q6 head as pinned MLX projects 2 to 5 rows (affine_qmv_wide):
@@ -1047,10 +1098,102 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
                                        uint sg [[simdgroup_index_in_threadgroup]]) {
   uint vocab = p[0];
   device const FileWord *words = (device const FileWord *)weight;
+  uint first = group * 32u;
+  // A shortlist scores rows [0, p[1]) and then the rows p[2] further on.
+  uint skip = first >= p[1] ? p[2] : 0u;
+#ifdef QD_MMA_TILES
+  // 8 SIMD groups: 2 halves of 16 tokens (ch_half = sg & 1) x 4 K-splits
+  // (k_part = sg >> 1), 8 groups of 64 per SG, 1 block of 8 rows (N <= 8).
+  uint ch_half = sg & 1u;
+  uint k_part = sg >> 1;
+  uint2 at = uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+                   ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+  uint col0 = ch_half * 16u + at.y;
+  uint col1 = col0 + 8u;
+  uint tok0 = min(first + col0, vocab - 1u) + skip;
+  uint tok1 = min(first + col1, vocab - 1u) + skip;
+  device const FileWord *wbase0 = words + ulong(tok0) * 384u + (at.x >> 1) * 3u;
+  device const FileWord *wbase1 = words + ulong(tok1) * 384u + (at.x >> 1) * 3u;
+  device const bfloat *xr0 = hidden + ulong(min(at.x, N - 1u)) * 2048u + at.y * 8u;
+  device const bfloat *xr1 = hidden + ulong(min(at.x + 1u, N - 1u)) * 2048u + at.y * 8u;
+
+  simdgroup_float8x8 sum0 = simdgroup_float8x8(0.f);
+  simdgroup_float8x8 sum1 = simdgroup_float8x8(0.f);
+
+  for (uint g = k_part; g < 32u; g += 4u) {
+    uint k0 = g * 64u;
+    float s0 = float(scale[ulong(tok0) * 32u + g]), b0 = float(bias[ulong(tok0) * 32u + g]);
+    float s1 = float(scale[ulong(tok1) * 32u + g]), b1 = float(bias[ulong(tok1) * 32u + g]);
+    device const FileWord *p0 = wbase0 + g * 12u;
+    device const FileWord *p1 = wbase1 + g * 12u;
+    uint a0 = uint(p0[0]), a1 = uint(p0[1]), a2 = uint(p0[2]);
+    uint c0 = uint(p1[0]), c1 = uint(p1[1]), c2 = uint(p1[2]);
+    float qa[16] = {
+        float(a0 & 63u), float((a0 >> 6) & 63u), float((a0 >> 12) & 63u), float((a0 >> 18) & 63u),
+        float((a0 >> 24) & 63u), float(((a0 >> 30) | (a1 << 2)) & 63u),
+        float((a1 >> 4) & 63u), float((a1 >> 10) & 63u),
+        float((a1 >> 16) & 63u), float((a1 >> 22) & 63u),
+        float(((a1 >> 28) | (a2 << 4)) & 63u), float((a2 >> 2) & 63u),
+        float((a2 >> 8) & 63u), float((a2 >> 14) & 63u),
+        float((a2 >> 20) & 63u), float((a2 >> 26) & 63u)};
+    float qb[16] = {
+        float(c0 & 63u), float((c0 >> 6) & 63u), float((c0 >> 12) & 63u), float((c0 >> 18) & 63u),
+        float((c0 >> 24) & 63u), float(((c0 >> 30) | (c1 << 2)) & 63u),
+        float((c1 >> 4) & 63u), float((c1 >> 10) & 63u),
+        float((c1 >> 16) & 63u), float((c1 >> 22) & 63u),
+        float(((c1 >> 28) | (c2 << 4)) & 63u), float((c2 >> 2) & 63u),
+        float((c2 >> 8) & 63u), float((c2 >> 14) & 63u),
+        float((c2 >> 20) & 63u), float((c2 >> 26) & 63u)};
+    bfloat4 x00 = *(device const bfloat4 *)(xr0 + k0);
+    bfloat4 x01 = *(device const bfloat4 *)(xr0 + k0 + 4u);
+    bfloat4 x10 = *(device const bfloat4 *)(xr1 + k0);
+    bfloat4 x11 = *(device const bfloat4 *)(xr1 + k0 + 4u);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      simdgroup_float8x8 wa, wb, right;
+      wa.thread_elements()[0] = fma(qa[j], s0, b0);
+      wa.thread_elements()[1] = fma(qa[8u + j], s0, b0);
+      wb.thread_elements()[0] = fma(qb[j], s1, b1);
+      wb.thread_elements()[1] = fma(qb[8u + j], s1, b1);
+      right.thread_elements()[0] = float(j < 4u ? x00[j] : x01[j - 4u]);
+      right.thread_elements()[1] = float(j < 4u ? x10[j] : x11[j - 4u]);
+      simdgroup_barrier(mem_flags::mem_none);
+      simdgroup_multiply_accumulate(sum0, wa, right, sum0);
+      simdgroup_multiply_accumulate(sum1, wb, right, sum1);
+    }
+  }
+
+  threadgroup float parts[3][2][32][4];
+  if (k_part) {
+    parts[k_part - 1u][ch_half][lane][0] = sum0.thread_elements()[0];
+    parts[k_part - 1u][ch_half][lane][1] = sum0.thread_elements()[1];
+    parts[k_part - 1u][ch_half][lane][2] = sum1.thread_elements()[0];
+    parts[k_part - 1u][ch_half][lane][3] = sum1.thread_elements()[1];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (k_part == 0u) {
+    float v0 = sum0.thread_elements()[0], v1 = sum0.thread_elements()[1];
+    float v2 = sum1.thread_elements()[0], v3 = sum1.thread_elements()[1];
+#pragma clang loop unroll(full)
+    for (uint part = 0; part < 3u; ++part) {
+      v0 += parts[part][ch_half][lane][0];
+      v1 += parts[part][ch_half][lane][1];
+      v2 += parts[part][ch_half][lane][2];
+      v3 += parts[part][ch_half][lane][3];
+    }
+    if (at.x < N) {
+      if (first + col0 < vocab) out[at.x * vocab + first + col0] = bfloat(v0);
+      if (first + col1 < vocab) out[at.x * vocab + first + col1] = bfloat(v2);
+    }
+    if (at.x + 1u < N) {
+      if (first + col0 < vocab) out[(at.x + 1u) * vocab + first + col0] = bfloat(v1);
+      if (first + col1 < vocab) out[(at.x + 1u) * vocab + first + col1] = bfloat(v3);
+    }
+  }
+#else
   uint quad = lane >> 2;
   uint cx = ((quad & 2) | (lane & 1)) * 4u;
   uint fm = (quad & 4) | ((lane >> 1) & 3);
-  uint first = group * 32u;
   constexpr auto spec = matmul2d_descriptor(
       16, 32, 16, false, true, true,
       matmul2d_descriptor::mode::multiply_accumulate);
@@ -1073,8 +1216,6 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
     out_tok[i] = min(first + cx + i, vocab - 1u);
     out_tok[4u + i] = min(first + 16u + cx + i, vocab - 1u);
   }
-  // A shortlist scores rows [0, p[1]) and then the rows p[2] further on.
-  uint skip = first >= p[1] ? p[2] : 0u;
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 4; ++i) {
     tok[i] += skip;
@@ -1144,6 +1285,7 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
         out[fm * vocab + first + col1] = bfloat(v1);
     }
   }
+#endif
 }
 #define VOCAB_NAX(N)                                                           \
   template [[host_name("vocab_project_q6_nax_batch_r" #N)]] kernel void        \

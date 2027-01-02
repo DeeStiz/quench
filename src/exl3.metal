@@ -5,6 +5,14 @@
 #include "kv_tiles.h"
 using namespace metal;
 #include "bf16_gate.h"
+#ifdef QD_MMA_TILES
+#include <metal_simdgroup_matrix>
+
+static inline uint2 exl3_block_coord(uint lane) {
+  return uint2((lane & 8u) / 2u + (lane & 1u) * 2u,
+               ((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+}
+#endif
 
 #define PARAM constant uint *p [[buffer(15)]]
 #define GRID uint3 g [[threadgroup_position_in_grid]]
@@ -314,6 +322,79 @@ inline void exl3_nax_64x64(device const float *rot, device const uint *packed, d
                            uint limit, uint sg, uint lane,
                            threadgroup half (*W)[64u * EXL3_W_STRIDE],
                            threadgroup uint (*tg)[64]) {
+  uint words = 4u * bits2;
+  uint n_tiles = N >> 4;
+  uint col_tile = (col0 >> 4) + sg;
+  uint k_tiles = K >> 4;
+#ifdef QD_MMA_TILES
+  // Direct 8x8 FP32 MMA for M1-M4: each SIMD group takes 16 channels across
+  // nblocks = ceil(limit / 8) 8-row blocks, staying 100% active on short runs
+  // and keeping full FP32 Hadamard precision without F16 scaling.
+  uint2 at = exl3_block_coord(lane);
+  uint nblocks = (limit + 7u) >> 3;
+  simdgroup_float8x8 acc[8][2];
+  ulong xrow[8];
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < 8u; ++b) {
+    acc[b][0] = acc[b][1] = simdgroup_float8x8(0.0f);
+    xrow[b] = ulong(row_base + min(b * 8u + at.y, limit - 1u)) * K + at.x;
+  }
+
+  stage_tile_dispatch(packed + ulong(col_tile) * words, bits2, book, lane, tg[sg],
+                      W[0] + sg * 16u * EXL3_W_STRIDE);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint kt = 0; kt < k_tiles; ++kt) {
+    uint cur = kt & 1u, nxt = cur ^ 1u;
+    if (kt + 1u < k_tiles) {
+      device const uint *next_tile = packed + (ulong(kt + 1u) * n_tiles + col_tile) * words;
+      stage_tile_dispatch(next_tile, bits2, book, lane, tg[sg],
+                          W[nxt] + sg * 16u * EXL3_W_STRIDE);
+    }
+    threadgroup const half *tile =
+        W[cur] + (sg * 16u + at.x) * EXL3_W_STRIDE + at.y;
+#pragma clang loop unroll(full)
+    for (uint s = 0; s < 2u; ++s) {
+      uint ks = s * 8u;
+      threadgroup const half *p0 = tile + ks;
+      threadgroup const half *p1 = p0 + 8u * EXL3_W_STRIDE;
+      simdgroup_float8x8 w0, w1;
+      w0.thread_elements()[0] = float(p0[0]);
+      w0.thread_elements()[1] = float(p0[EXL3_W_STRIDE]);
+      w1.thread_elements()[0] = float(p1[0]);
+      w1.thread_elements()[1] = float(p1[EXL3_W_STRIDE]);
+#define EXL3_STEP_B(B_IDX)                                                     \
+  if ((B_IDX) < nblocks) {                                                     \
+    simdgroup_float8x8 a;                                                      \
+    device const float *xp = rot + xrow[B_IDX] + kt * 16u + ks;                \
+    a.thread_elements()[0] = xp[0];                                            \
+    a.thread_elements()[1] = xp[1];                                            \
+    simdgroup_barrier(mem_flags::mem_none);                                    \
+    simdgroup_multiply_accumulate(acc[B_IDX][0], a, w0, acc[B_IDX][0]);        \
+    simdgroup_multiply_accumulate(acc[B_IDX][1], a, w1, acc[B_IDX][1]);        \
+  }
+      EXL3_STEP_B(0u) EXL3_STEP_B(1u) EXL3_STEP_B(2u) EXL3_STEP_B(3u)
+      EXL3_STEP_B(4u) EXL3_STEP_B(5u) EXL3_STEP_B(6u) EXL3_STEP_B(7u)
+#undef EXL3_STEP_B
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  uint c0 = col0 + sg * 16u + at.x;
+#pragma clang loop unroll(full)
+  for (uint b = 0; b < 8u; ++b) {
+    if (b >= nblocks)
+      break;
+    uint r = b * 8u + at.y;
+    if (r >= limit)
+      continue;
+    ulong base = ulong(row_base + r) * N + c0;
+    out[base] = acc[b][0].thread_elements()[0];
+    out[base + 1u] = acc[b][0].thread_elements()[1];
+    out[base + 8u] = acc[b][1].thread_elements()[0];
+    out[base + 9u] = acc[b][1].thread_elements()[1];
+  }
+#else
   constexpr auto spec =
       matmul2d_descriptor(16, 32, 16, false, true, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
@@ -328,10 +409,6 @@ inline void exl3_nax_64x64(device const float *rot, device const uint *packed, d
     acc1[i] = 0.0f;
   }
 
-  uint words = 4u * bits2;
-  uint n_tiles = N >> 4;
-  uint col_tile = (col0 >> 4) + sg;
-  uint k_tiles = K >> 4;
   uint2 at = kv_patch(lane);
   uint row0 = sg * 16u;
   bool active = row0 < limit;
@@ -391,6 +468,7 @@ inline void exl3_nax_64x64(device const float *rot, device const uint *packed, d
     out[off] = acc0[i] * 16.0f;
     out[off + 32u] = acc1[i] * 16.0f;
   }
+#endif
 }
 
 // p: K, N (padded % 64 == 0), bits2, book, rows.
@@ -448,14 +526,17 @@ kernel void exl3_expert_input_grouped(device const bfloat *x, device const half 
   threadgroup float block[128];
   uint K = p[0], expand = p[1], col = g.x * 128u + t;
   uint run = runs[1u + g.y];
-  uint first = (run & 0xffffffu) * 16u, limit = (run >> 24) * 16u;
+  uint first = (run & 0xffffffu) * 16u;
+  uint limit = ((run >> 24) & 0xfu) * 16u;
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
   uint expert = owner[run & 0xffffffu];
   float scale = float(su[ulong(expert) * K + col]);
-  for (uint r = 0; r < limit; ++r) {
+  for (uint r = 0; r < real_limit; ++r) {
     uint dst = first + r;
     uint src = expand ? source[dst] : dst;
     rot[ulong(dst) * K + col] = hadamard128(float(x[ulong(src) * K + col]) * scale, t, block);
-    if (r + 1u < limit)
+    if (r + 1u < real_limit)
       threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -471,11 +552,13 @@ kernel void exl3_expert_product_grouped(device const float *rot, device const ui
   threadgroup half W[2][64u * EXL3_W_STRIDE];
   threadgroup uint tg[4][64];
   uint run = runs[1u + g.y];
-  uint first_tile = run & 0xffffffu, limit = (run >> 24) * 16u;
+  uint first_tile = run & 0xffffffu, limit = ((run >> 24) & 0xfu) * 16u;
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
   uint expert = owner[first_tile];
   device const uint *entry = offsets + expert * 3u;
   exl3_nax_64x64(rot, packed + entry[0], out, p[0], p[1], entry[1], entry[2], g.x * 64u,
-                 first_tile * 16u, limit, sg, lane, W, tg);
+                 first_tile * 16u, real_limit, sg, lane, W, tg);
 }
 
 // p: N. Grid: (N / 128, runs, 1), width 128.
@@ -487,13 +570,15 @@ kernel void exl3_expert_output_grouped(device const float *product, device const
   threadgroup float block[128];
   uint N = p[0], col = g.x * 128u + t;
   uint run = runs[1u + g.y];
-  uint first = (run & 0xffffffu) * 16u, limit = (run >> 24) * 16u;
+  uint first = (run & 0xffffffu) * 16u, limit = ((run >> 24) & 0xfu) * 16u;
+  uint trim8 = (run >> 28) & 0x3u;
+  uint real_limit = limit > trim8 * 8u ? limit - trim8 * 8u : 8u;
   uint expert = owner[run & 0xffffffu];
   float scale = (1.0f / 128.0f) * float(sv[ulong(expert) * N + col]);
-  for (uint r = 0; r < limit; ++r) {
+  for (uint r = 0; r < real_limit; ++r) {
     ulong i = ulong(first + r) * N + col;
     y[i] = bfloat(hadamard128(product[i], t, block) * scale);
-    if (r + 1u < limit)
+    if (r + 1u < real_limit)
       threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -611,6 +696,71 @@ kernel void decoder_f16_linear_nax(device const bfloat *x, device const half *w,
                                    uint lane [[thread_index_in_simdgroup]]) {
   uint K = p[0], N = p[1], rows = p[2];
   uint row_base = g.y * 64u, col0 = g.x * 64u;
+#ifdef QD_MMA_TILES
+  if (row_base >= rows)
+    return;
+  uint2 at = exl3_block_coord(lane);
+  uint c0 = col0 + sg * 16u + at.y;
+  uint c1 = c0 + 8u;
+  device const half *w0 = w + ulong(min(c0, N - 1u)) * K + at.x * 2u;
+  device const half *w1 = w + ulong(min(c1, N - 1u)) * K + at.x * 2u;
+  uint total_blocks = (min(64u, rows - row_base) + 7u) >> 3;
+  for (uint done = 0u; done < total_blocks; done += 4u) {
+    uint nb = min(4u, total_blocks - done);
+    simdgroup_float8x8 sum0[4], sum1[4];
+    ulong x0[4], x1[4];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4u; ++r) {
+      sum0[r] = sum1[r] = simdgroup_float8x8(0.0f);
+      uint rbase = row_base + (done + r) * 8u;
+      x0[r] = ulong(min(rbase + at.x, rows - 1u)) * K + at.y * 2u;
+      x1[r] = ulong(min(rbase + at.x + 1u, rows - 1u)) * K + at.y * 2u;
+    }
+    for (uint k = 0; k < K; k += 16u) {
+      half4 hv0 = *(device const half4 *)(w0 + k);
+      half4 hv1 = *(device const half4 *)(w1 + k);
+      simdgroup_float8x8 wm0[2], wm1[2];
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 2u; ++j) {
+        wm0[j].thread_elements()[0] = float(hv0[j]);
+        wm0[j].thread_elements()[1] = float(hv0[2u + j]);
+        wm1[j].thread_elements()[0] = float(hv1[j]);
+        wm1[j].thread_elements()[1] = float(hv1[2u + j]);
+      }
+#define F16_STEP_R(R_IDX)                                                      \
+  if ((R_IDX) < nb) {                                                          \
+    device const bfloat *xp0 = x + x0[R_IDX] + k;                              \
+    device const bfloat *xp1 = x + x1[R_IDX] + k;                              \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint j = 0; j < 2u; ++j) {                                            \
+      simdgroup_float8x8 right;                                                \
+      right.thread_elements()[0] = float(xp0[j]);                              \
+      right.thread_elements()[1] = float(xp1[j]);                              \
+      simdgroup_barrier(mem_flags::mem_none);                                  \
+      simdgroup_multiply_accumulate(sum0[R_IDX], wm0[j], right, sum0[R_IDX]);  \
+      simdgroup_multiply_accumulate(sum1[R_IDX], wm1[j], right, sum1[R_IDX]);  \
+    }                                                                          \
+  }
+      F16_STEP_R(0u) F16_STEP_R(1u) F16_STEP_R(2u) F16_STEP_R(3u)
+#undef F16_STEP_R
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < 4u; ++r) {
+      if (r >= nb)
+        break;
+      uint r0 = row_base + (done + r) * 8u + at.x;
+      uint r1 = r0 + 1u;
+      if (r0 < rows) {
+        if (c0 < N) y[ulong(r0) * N + c0] = B(sum0[r].thread_elements()[0]);
+        if (c1 < N) y[ulong(r0) * N + c1] = B(sum1[r].thread_elements()[0]);
+      }
+      if (r1 < rows) {
+        if (c0 < N) y[ulong(r1) * N + c0] = B(sum0[r].thread_elements()[1]);
+        if (c1 < N) y[ulong(r1) * N + c1] = B(sum1[r].thread_elements()[1]);
+      }
+    }
+  }
+#else
   uint row0 = row_base + sg * 16u;
   if (row0 >= rows)
     return;
@@ -663,4 +813,5 @@ kernel void decoder_f16_linear_nax(device const bfloat *x, device const half *w,
     if (c + 32u < N)
       y[ulong(r) * N + c + 32u] = B(acc1[i]);
   }
+#endif
 }
